@@ -101,7 +101,7 @@ def main(argv=None) -> None:
             try:
                 user_in = input("You> ").strip()
             except (EOFError, KeyboardInterrupt):
-                print("\nBye.")
+                print("\nGoodbye!")
                 break
             if not user_in:
                 continue
