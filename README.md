@@ -22,9 +22,7 @@ pip install bitsandbytes
 ### 1. CLI command
 
 ```bash
-# Interactive chat session with compare enabled 
-# Outputs: Base w/o review prompt, Base with review prompt, & Candor output with reivew prompt
-# Takes 3x normal model generation time (remove --compare for 1x speed) and 0 additional VRAM.
+# Interactive chat session with compare enabled (base model & Candor output)
 candor chat Qwen/Qwen3-4B --compare --preset anti_deception --review ethics
 
 # Same as above, with visible Chain-of-Thought before each reply
