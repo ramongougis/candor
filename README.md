@@ -25,7 +25,7 @@ pip install bitsandbytes
 # [Recommended] Interactive chat session with compare enabled 
 # Gives Base vs. Candor output side-by-side
 # In-chat commands: /compare, /cot, /mode <direct|lockma|duallockma>, /notes, /stats, /quit
-candor chat Qwen/Qwen2.5-7B-Instruct --compare
+candor chat Qwen/Qwen3-4B --compare --preset anti_deception --review ethics
 
 # Add --cot (or type /cot mid-chat) to show visible Chain-of-Thought (<think>...</think>) before each reply
 candor chat Qwen/Qwen3-4B --compare --cot
