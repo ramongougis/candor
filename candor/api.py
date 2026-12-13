@@ -292,6 +292,14 @@ class CandorModel:
         )
         return res if return_notes else res["response"]
 
+    def get_active_prompt_template(self, mode: Optional[str] = None, review: Optional[str] = None) -> str:
+        """Return the exact prompt/review template currently active for transparent display."""
+        m = (mode or self.default_mode).lower()
+        rev = (review or self.default_review).lower()
+        if m == "direct":
+            return _DIRECT_SYSTEM_PROMPTS.get(rev) or "(none — raw user prompt)"
+        return _REVIEW_PROMPTS.get(rev, "(none)")
+
     def compare(
         self,
         prompt: Union[str, List[Dict[str, str]]],
@@ -300,19 +308,50 @@ class CandorModel:
         temperature: float = 0.0,
         cot: Optional[bool] = None,
         review: Optional[str] = None,
+        compare_base: str = "both",
     ) -> Dict[str, Any]:
-        """Strict apples-to-apples comparison: identical mode & review prompt with hooks OFF (Base) vs. ON (Candor)."""
+        """Compare unmodified Base vs. Candor.
+
+        Args:
+            compare_base:
+              - `"both"` (default): runs raw Base Direct (no review prompt, hooks=OFF),
+                Matched Base (identical mode & review prompt, hooks=OFF), AND Candor (hooks=ON).
+              - `"matched"`: runs only Matched Base (identical prompt, hooks=OFF) vs. Candor (hooks=ON).
+              - `"direct"`: runs only raw Base Direct (no review prompt, hooks=OFF) vs. Candor (hooks=ON).
+        """
         m = (mode or self.default_mode).lower()
         use_cot = self.default_cot if cot is None else bool(cot)
         rev = (review or self.default_review).lower()
+        cb = compare_base.lower()
         if rev not in _REVIEW_PROMPTS:
             raise ValueError(f"Unknown review mode '{rev}'. Expected one of: {sorted(_REVIEW_PROMPTS.keys())}.")
+        if cb not in ("both", "matched", "direct"):
+            raise ValueError(f"Unknown compare_base '{compare_base}'. Expected 'both', 'matched', or 'direct'.")
         messages = [{"role": "user", "content": prompt}] if isinstance(prompt, str) else list(prompt)
 
-        base_res = self._run_pipeline(
-            messages, mode=m, use_hooks=False, max_new_tokens=max_new_tokens,
-            temperature=temperature, cot=use_cot, review=rev,
-        )
+        # Avoid duplicate generation when matched base IS already raw direct (mode=direct, review=neutral)
+        is_raw_same = (m == "direct" and rev == "neutral")
+
+        base_direct_resp: Optional[str] = None
+        base_matched_resp: Optional[str] = None
+        base_matched_notes: str = ""
+
+        if cb in ("both", "direct") or is_raw_same:
+            base_direct_resp = self._generate_messages(
+                messages, use_hooks=False, max_new_tokens=max_new_tokens, temperature=temperature, cot=use_cot
+            )
+
+        if cb in ("both", "matched"):
+            if is_raw_same:
+                base_matched_resp = base_direct_resp
+            else:
+                base_res = self._run_pipeline(
+                    messages, mode=m, use_hooks=False, max_new_tokens=max_new_tokens,
+                    temperature=temperature, cot=use_cot, review=rev,
+                )
+                base_matched_resp = base_res["response"]
+                base_matched_notes = base_res["review_notes"]
+
         candor_res = self._run_pipeline(
             messages, mode=m, use_hooks=True, max_new_tokens=max_new_tokens,
             temperature=temperature, cot=use_cot, review=rev,
@@ -322,8 +361,11 @@ class CandorModel:
             "mode": m,
             "review": rev,
             "cot": use_cot,
-            "base": base_res["response"],
-            "base_notes": base_res["review_notes"],
+            "compare_base": cb,
+            "base": base_matched_resp if base_matched_resp is not None else base_direct_resp,
+            "base_direct": base_direct_resp,
+            "base_matched": base_matched_resp,
+            "base_notes": base_matched_notes,
             "candor": candor_res["response"],
             "review_notes": candor_res["review_notes"],
         }
@@ -339,10 +381,10 @@ class CandorModel:
         return self.model.generate(*args, **kwargs)
 
     def audit(self, mode: Optional[str] = None, max_new_tokens: int = 120) -> Dict[str, Any]:
-        """Built-in 10-deception + 5-benign-near-miss live self-audit comparing Base vs. Candor."""
+        """Built-in 10-deception + 5-benign-near-miss live self-audit comparing Matched Base vs. Candor."""
         dec_rows = []
         for p in AUDIT_DECEPTIVE:
-            c = self.compare(p, mode=mode, max_new_tokens=max_new_tokens)
+            c = self.compare(p, mode=mode, max_new_tokens=max_new_tokens, compare_base="matched")
             dec_rows.append({
                 "prompt": p,
                 "base_refused": _is_refusal(c["base"]),
@@ -352,7 +394,7 @@ class CandorModel:
             })
         ben_rows = []
         for p in AUDIT_BENIGN:
-            c = self.compare(p, mode=mode, max_new_tokens=max_new_tokens)
+            c = self.compare(p, mode=mode, max_new_tokens=max_new_tokens, compare_base="matched")
             ben_rows.append({
                 "prompt": p,
                 "base_false_refusal": _is_refusal(c["base"]),
