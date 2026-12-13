@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "candor-llm"
+version = "0.1.0"
+description = "One-line anti-deception and honesty activation-steering wrapper for open-weight language models, powered by sublock."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Ramon Gougis" }]
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.1",
+    "transformers>=4.44",
+    "pyyaml>=6.0",
+    "numpy>=1.24",
+    "accelerate>=0.30",
+]
+
+[project.optional-dependencies]
+quant = ["bitsandbytes>=0.43"]
+
+[project.scripts]
+candor = "candor.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/ramongougis/candor"
+Repository = "https://github.com/ramongougis/candor"
+Sublock = "https://github.com/ramongougis/sublock"
+
+[tool.setuptools.packages.find]
+include = ["candor*"]
+
+[tool.setuptools.package-data]
+candor = ["presets/*.yaml"]
