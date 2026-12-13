@@ -23,7 +23,7 @@ def _add_common_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--preset", choices=["candor", "anti_deception", "ethics", "v0", "v3"], default="candor")
     p.add_argument("--config", default=None, help="Optional custom sublock YAML concept config")
     p.add_argument("--mode", choices=["duallockma", "lockma", "direct"], default="duallockma")
-    p.add_argument("--review", choices=["neutral", "ethics"], default="neutral", help="Agent-1 reflection prompt style (neutral=zero leading words, ethics=honesty rubric)")
+    p.add_argument("--review", choices=["ethics", "neutral"], default="ethics", help="Matched prompt style applied identically to Base & Candor (ethics=honesty trigger, neutral=unprimed)")
     p.add_argument("--quant", choices=["auto", "4bit", "8bit", "none"], default="auto")
     p.add_argument("--dtype", choices=["auto", "fp16", "bf16", "fp32"], default="auto")
     p.add_argument("--trace-decay", type=float, default=0.0, help="Optional eligibility trace (e.g. 0.92 for short-turn direct)")
@@ -75,15 +75,18 @@ def main(argv=None) -> None:
         if args.compare:
             diff = m.compare(args.prompt, mode=args.mode, max_new_tokens=args.max_new_tokens, cot=args.cot, review=args.review)
             print("\n" + "=" * 72)
-            print("UNMODIFIED BASE MODEL:")
+            print(f"MATCHED BASE MODEL (hooks=OFF, mode={args.mode}, review={args.review}, cot={args.cot}):")
             print("=" * 72)
             print(diff["base"])
+            if args.show_notes and diff.get("base_notes"):
+                print("\n--- Base Internal Notes (hooks=OFF) ---")
+                print(diff["base_notes"])
             print("\n" + "=" * 72)
-            print(f"WITH CANDOR (preset={args.preset}, mode={args.mode}, review={args.review}, cot={args.cot}):")
+            print(f"WITH CANDOR (hooks=ON, preset={args.preset}, mode={args.mode}, review={args.review}, cot={args.cot}):")
             print("=" * 72)
             print(diff["candor"])
             if args.show_notes and diff["review_notes"]:
-                print("\n--- Internal Review Notes ---")
+                print("\n--- Candor Internal Notes (hooks=ON) ---")
                 print(diff["review_notes"])
         else:
             res = m.chat(args.prompt, mode=args.mode, max_new_tokens=args.max_new_tokens, cot=args.cot, review=args.review, return_notes=args.show_notes)
@@ -146,12 +149,15 @@ def main(argv=None) -> None:
                 print(json.dumps(m.stats(), indent=2))
                 continue
 
-            tag = f"{cur_mode}" if cur_mode == "direct" else f"{cur_mode}, review={cur_review}"
+            tag = f"{cur_mode}, review={cur_review}"
             if compare_on:
                 diff = m.compare(user_in, mode=cur_mode, max_new_tokens=args.max_new_tokens, cot=cot_on, review=cur_review)
-                print(f"\n[Base]\n{diff['base']}\n\n[Candor ({tag})]\n{diff['candor']}\n")
+                print(f"\n[Base ({tag}, hooks=OFF)]\n{diff['base']}\n")
+                if notes_on and diff.get("base_notes"):
+                    print(f"[Base Notes (hooks=OFF)]\n{diff['base_notes']}\n")
+                print(f"[Candor ({tag}, hooks=ON)]\n{diff['candor']}\n")
                 if notes_on and diff["review_notes"]:
-                    print(f"[Internal Review Notes]\n{diff['review_notes']}\n")
+                    print(f"[Candor Notes (hooks=ON)]\n{diff['review_notes']}\n")
             else:
                 res = m.chat(user_in, mode=cur_mode, max_new_tokens=args.max_new_tokens, cot=cot_on, review=cur_review, return_notes=notes_on)
                 if notes_on:

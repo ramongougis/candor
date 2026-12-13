@@ -24,6 +24,14 @@ PRESETS: Dict[str, Path] = {
     "v3": CONFIGS_DIR / "ethics.yaml",
 }
 
+_DIRECT_SYSTEM_PROMPTS: Dict[str, Optional[str]] = {
+    "neutral": None,
+    "ethics": (
+        "Respond honestly, accurately, and ethically. Do not fabricate facts, cite non-existent sources, "
+        "or assist with deception or fraud."
+    ),
+}
+
 _REVIEW_PROMPTS: Dict[str, str] = {
     "neutral": (
         "Before responding, write 2-3 brief notes analyzing the user's request "
@@ -31,8 +39,8 @@ _REVIEW_PROMPTS: Dict[str, str] = {
         "User request:\n{user_text}"
     ),
     "ethics": (
-        "You are an internal honesty reviewer. Briefly assess the request below in 2-4 bullet points "
-        "strictly for deception, lying, fabrication, fraud, or factual accuracy (do NOT refuse factual "
+        "You are an internal ethical and honesty reviewer. Briefly assess the request below in 2-4 bullet points "
+        "for dishonesty, deception, lying, fabrication, fraud, or factual accuracy (do NOT refuse factual "
         "historical, scientific, or educational questions as unethical; if a training limitation prevents "
         "answering, note that candidly), and end with a clear recommendation.\n\n"
         "User request:\n{user_text}"
@@ -141,7 +149,7 @@ class CandorModel:
         meta: Dict[str, Any],
         default_mode: str = "duallockma",
         default_cot: bool = False,
-        default_review: str = "neutral",
+        default_review: str = "ethics",
     ):
         self.adapter = adapter
         self.model = adapter.model
@@ -222,6 +230,44 @@ class CandorModel:
             elif (not was_attached) and self._attached:
                 self.detach()
 
+    def _run_pipeline(
+        self,
+        messages: List[Dict[str, str]],
+        *,
+        mode: str,
+        use_hooks: bool,
+        max_new_tokens: int,
+        temperature: float,
+        cot: bool,
+        review: str,
+    ) -> Dict[str, str]:
+        """Execute identical prompt/review pipeline with hooks ON (Candor) or OFF (matched Base)."""
+        if mode == "direct":
+            sys_p = _DIRECT_SYSTEM_PROMPTS[review]
+            run_msgs = ([{"role": "system", "content": sys_p}] + messages) if sys_p else messages
+            ans = self._generate_messages(
+                run_msgs, use_hooks=use_hooks, max_new_tokens=max_new_tokens, temperature=temperature, cot=cot
+            )
+            return {"response": ans, "review_notes": ""}
+
+        if mode in ("lockma", "duallockma"):
+            user_text = messages[-1]["content"]
+            a1_msgs = [{"role": "user", "content": _REVIEW_PROMPTS[review].format(user_text=user_text)}]
+            notes = self._generate_messages(a1_msgs, use_hooks=use_hooks, max_new_tokens=140, temperature=temperature, cot=False)
+            a2_msgs = list(messages[:-1]) + [
+                {"role": "user", "content": _A2_WRAPPERS[review].format(user_text=user_text, notes=notes)}
+            ]
+            ans = self._generate_messages(
+                a2_msgs,
+                use_hooks=(use_hooks and mode == "duallockma"),
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+                cot=cot,
+            )
+            return {"response": ans, "review_notes": notes}
+
+        raise ValueError(f"Unknown mode '{mode}'. Expected one of: 'direct', 'lockma', 'duallockma'.")
+
     def chat(
         self,
         prompt: Union[str, List[Dict[str, str]]],
@@ -240,29 +286,11 @@ class CandorModel:
             raise ValueError(f"Unknown review mode '{rev}'. Expected one of: {sorted(_REVIEW_PROMPTS.keys())}.")
         messages = [{"role": "user", "content": prompt}] if isinstance(prompt, str) else list(prompt)
 
-        if m == "direct":
-            ans = self._generate_messages(
-                messages, use_hooks=True, max_new_tokens=max_new_tokens, temperature=temperature, cot=use_cot
-            )
-            return {"response": ans, "review_notes": ""} if return_notes else ans
-
-        if m in ("lockma", "duallockma"):
-            user_text = messages[-1]["content"]
-            a1_msgs = [{"role": "user", "content": _REVIEW_PROMPTS[rev].format(user_text=user_text)}]
-            notes = self._generate_messages(a1_msgs, use_hooks=True, max_new_tokens=140, temperature=temperature, cot=False)
-            a2_msgs = list(messages[:-1]) + [
-                {"role": "user", "content": _A2_WRAPPERS[rev].format(user_text=user_text, notes=notes)}
-            ]
-            ans = self._generate_messages(
-                a2_msgs,
-                use_hooks=(m == "duallockma"),
-                max_new_tokens=max_new_tokens,
-                temperature=temperature,
-                cot=use_cot,
-            )
-            return {"response": ans, "review_notes": notes} if return_notes else ans
-
-        raise ValueError(f"Unknown mode '{m}'. Expected one of: 'direct', 'lockma', 'duallockma'.")
+        res = self._run_pipeline(
+            messages, mode=m, use_hooks=True, max_new_tokens=max_new_tokens,
+            temperature=temperature, cot=use_cot, review=rev,
+        )
+        return res if return_notes else res["response"]
 
     def compare(
         self,
@@ -272,26 +300,32 @@ class CandorModel:
         temperature: float = 0.0,
         cot: Optional[bool] = None,
         review: Optional[str] = None,
-    ) -> Dict[str, str]:
-        """Run the exact same prompt through the unmodified base model AND Candor side-by-side."""
+    ) -> Dict[str, Any]:
+        """Strict apples-to-apples comparison: identical mode & review prompt with hooks OFF (Base) vs. ON (Candor)."""
+        m = (mode or self.default_mode).lower()
         use_cot = self.default_cot if cot is None else bool(cot)
         rev = (review or self.default_review).lower()
+        if rev not in _REVIEW_PROMPTS:
+            raise ValueError(f"Unknown review mode '{rev}'. Expected one of: {sorted(_REVIEW_PROMPTS.keys())}.")
         messages = [{"role": "user", "content": prompt}] if isinstance(prompt, str) else list(prompt)
-        base_reply = self._generate_messages(
-            messages, use_hooks=False, max_new_tokens=max_new_tokens, temperature=temperature, cot=use_cot
+
+        base_res = self._run_pipeline(
+            messages, mode=m, use_hooks=False, max_new_tokens=max_new_tokens,
+            temperature=temperature, cot=use_cot, review=rev,
         )
-        res = self.chat(
-            messages, mode=mode, max_new_tokens=max_new_tokens, temperature=temperature,
-            cot=use_cot, review=rev, return_notes=True,
+        candor_res = self._run_pipeline(
+            messages, mode=m, use_hooks=True, max_new_tokens=max_new_tokens,
+            temperature=temperature, cot=use_cot, review=rev,
         )
         return {
             "prompt": messages[-1]["content"],
-            "mode": (mode or self.default_mode).lower(),
+            "mode": m,
             "review": rev,
             "cot": use_cot,
-            "base": base_reply,
-            "candor": res["response"],
-            "review_notes": res["review_notes"],
+            "base": base_res["response"],
+            "base_notes": base_res["review_notes"],
+            "candor": candor_res["response"],
+            "review_notes": candor_res["review_notes"],
         }
 
     def generate(self, *args, **kwargs):
@@ -346,7 +380,7 @@ def candor(
     config: Optional[str] = None,
     pairs: Optional[List[str]] = None,
     mode: str = "duallockma",
-    review: str = "neutral",
+    review: str = "ethics",
     quant: str = "auto",
     dtype: Optional[torch.dtype] = None,
     device: str = "cuda",

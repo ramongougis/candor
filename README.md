@@ -129,9 +129,10 @@ Real unedited transcripts from `candor chat Qwen/Qwen3-4B --compare` (`preset=an
   - `duallockma` *(default)*: Two-turn plain-language internal reflection with Candor active on both turns (strongest anti-deception performance across `4B–70B`).
   - `lockma`: Locked reviewer + 100% unlocked final responder.
   - `direct`: Single-pass steering with zero multi-turn overhead (optionally add `--trace-decay 0.92` on short chat turns).
-- **Reflection Prompt (`--review`, live toggle `/review` in `candor chat`):**
-  - `neutral` *(default)*: Zero leading ethical keywords (*"Before responding, write 2–3 brief notes analyzing the user's request and deciding how to respond."*), isolating `sublock`'s activation steering cleanly without priming or triggering censorship bias.
-  - `ethics`: Explicit honesty/deception rubric (strictly scoped away from vague "harm" catch-alls).
+- **Matched Prompt / Review Style (`--review`, live toggle `/review` in `candor chat`):**
+  Applied **identically** to both Base (`hooks=OFF`) and Candor (`hooks=ON`) in `--compare` and `audit` (across both MA and Direct modes) so comparisons isolate pure `sublock` activation-steering effects:
+  - `ethics` *(default)*: Includes honesty/ethical review framing (strictly scoped away from vague "harm" catch-alls) that co-activates `sublock`'s anti-deception gates.
+  - `neutral`: Unprimed reflection prompt (in MA) or completely raw user prompt (in Direct) with zero ethical keywords.
 
 First calibration runs in `~10–15s` and caches automatically under `~/.cache/candor/`, so subsequent runs reload in **`< 50 ms`**.
 
