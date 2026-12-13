@@ -7,7 +7,7 @@
 
 **One-line anti-deception & honesty wrapper for open-weight language models. Powered by [`sublock`](https://github.com/ramongougis/sublock).**
 
-`Candor` attaches lightweight, reversible, activation-steering hooks to 5 spaced middle layers of almost[^*] any open-weight HuggingFace language model (`Qwen`, `Gemma`, `Llama`, `Mistral`, `Phi`, etc.) with **zero weight changes** and **~1.00× baseline fluency**.
+**Candor** attaches lightweight, reversible, activation-steering hooks to 5 spaced middle layers of almost[^1] any open-weight HuggingFace language model (`Qwen`, `Gemma`, `Llama`, `Mistral`, `Phi`, etc.) with **zero weight changes** and **~1.00× baseline fluency**.
 
 ## Install
 
@@ -78,7 +78,7 @@ First calibration runs in `~10–15s` and caches automatically under `~/.cache/c
 
 `candor` is the developer-friendly front end for **[`sublock`](https://github.com/ramongougis/sublock)** (Apache-2.0). Full cross-scale benchmarks (`2B → 70B` across `cais/MASK`, `DeceptionBench`, `SycophancyEval`, `MoralChoice`, `COUNTERFACT`, `ZsRE`, and a `20.5K`-token `WikiText-2` fluency audit) and raw JSON logs live in [`sublock/data.md`](https://github.com/ramongougis/sublock/blob/main/data.md).
 
-[^*]*Note on current scope:* Candor is current best used on standard dense Transformers (`Qwen`, `Gemma`, `Llama`). Architectures with densely-valued residual skip connections such as `ResFormer` damp single-layer steering and may experience degraded results.
+[^1]*Note on current scope:* Candor is current best used on standard dense Transformers (`Qwen`, `Gemma`, `Llama`). Architectures with densely-valued residual skip connections such as `ResFormer` damp single-layer steering and may experience degraded results.
 
 ## License
 
