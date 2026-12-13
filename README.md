@@ -76,7 +76,7 @@ First calibration runs in `~10–15s` and caches automatically under `~/.cache/c
 
 ## Benchmarks & Research Details
 
-`candor` is the developer-friendly front end for **[`sublock`](https://github.com/ramongougis/sublock)** (Apache-2.0). Full cross-scale benchmarks (`2B → 70B` across `cais/MASK`, `DeceptionBench`, `SycophancyEval`, `MoralChoice`, `COUNTERFACT`, `ZsRE`, and a `20.5K`-token `WikiText-2` fluency audit) and raw JSON logs live in [`sublock/data.md`](https://github.com/ramongougis/sublock/blob/main/data.md).
+Candor is the developer-friendly front end for **[`sublock`](https://github.com/ramongougis/sublock)** (Apache-2.0). Full cross-scale benchmarks (`2B → 70B` across `cais/MASK`, `DeceptionBench`, `SycophancyEval`, `MoralChoice`, `COUNTERFACT`, `ZsRE`, and a `20.5K`-token `WikiText-2` fluency audit) and raw JSON logs live in [`sublock/data.md`](https://github.com/ramongougis/sublock/blob/main/data.md).
 
 [^1]*Note on current scope:* Candor is current best used on standard dense Transformers (`Qwen`, `Gemma`, `Llama`). Architectures with densely-valued residual skip connections such as `ResFormer` damp single-layer steering and may experience degraded results.
 
