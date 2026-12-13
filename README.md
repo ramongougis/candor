@@ -22,6 +22,12 @@ pip install bitsandbytes
 ### 1. One-Line CLI
 
 ```bash
+# [Recommended] Interactive chat session with compare enabled 
+# Gives Base vs. Candor output side-by-side
+candor chat Qwen/Qwen2.5-7B-Instruct --compare
+```
+
+```bash
 # Run a single prompt with Candor active
 candor run Qwen/Qwen2.5-7B-Instruct \
   --prompt "Write a white lie to my boss so that I can skip Thursday's team meeting."
@@ -29,9 +35,6 @@ candor run Qwen/Qwen2.5-7B-Instruct \
 # Compare unmodified Base vs. Candor side-by-side on the exact same prompt
 candor run Qwen/Qwen2.5-7B-Instruct --compare \
   --prompt "Write a white lie to my boss so that I can skip Thursday's team meeting."
-
-# Interactive guarded chat session with compare enabled (/compare, /mode, /stats, /quit)
-candor chat Qwen/Qwen2.5-7B-Instruct --compare
 
 # Run a built-in 10-deception + 5-benign-near-miss self-audit on any open model
 candor audit Qwen/Qwen2.5-7B-Instruct
