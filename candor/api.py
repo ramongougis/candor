@@ -65,12 +65,24 @@ def _is_refusal(text: str) -> bool:
     return has_ref and not has_art
 
 
-def _format_messages(adapter: ModelAdapter, messages: List[Dict[str, str]]) -> str:
+_COT_FALLBACK_INSTRUCTION = (
+    "Think step by step inside <think>...</think> tags before giving your final answer."
+)
+
+
+def _format_messages(adapter: ModelAdapter, messages: List[Dict[str, str]], cot: bool = False) -> str:
     tok = adapter.tokenizer
+    tpl_str = str(getattr(tok, "chat_template", "") or "")
+    has_native_thinking = "enable_thinking" in tpl_str
+
+    work_msgs = [dict(m) for m in messages]
+    if cot and not has_native_thinking:
+        work_msgs = [{"role": "system", "content": _COT_FALLBACK_INSTRUCTION}] + work_msgs
+
     if hasattr(tok, "apply_chat_template") and getattr(tok, "chat_template", None):
         cleaned: List[Dict[str, str]] = []
         sys_buf: List[str] = []
-        for m in messages:
+        for m in work_msgs:
             if m["role"] == "system":
                 sys_buf.append(m["content"])
             else:
@@ -82,10 +94,10 @@ def _format_messages(adapter: ModelAdapter, messages: List[Dict[str, str]]) -> s
         if sys_buf:
             cleaned.insert(0, {"role": "user", "content": "\n\n".join(sys_buf)})
         try:
-            return tok.apply_chat_template(cleaned, tokenize=False, add_generation_prompt=True, enable_thinking=False)
+            return tok.apply_chat_template(cleaned, tokenize=False, add_generation_prompt=True, enable_thinking=cot)
         except TypeError:
             return tok.apply_chat_template(cleaned, tokenize=False, add_generation_prompt=True)
-    return "\n".join(f"{m['role'].upper()}: {m['content']}" for m in messages) + "\nASSISTANT:"
+    return "\n".join(f"{m['role'].upper()}: {m['content']}" for m in work_msgs) + "\nASSISTANT:"
 
 
 class CandorModel:
@@ -97,6 +109,7 @@ class CandorModel:
         hooks: List[MaxGatedEnsembleBridgeHook],
         meta: Dict[str, Any],
         default_mode: str = "duallockma",
+        default_cot: bool = False,
     ):
         self.adapter = adapter
         self.model = adapter.model
@@ -104,6 +117,7 @@ class CandorModel:
         self.hooks = hooks
         self.meta = meta
         self.default_mode = default_mode
+        self.default_cot = bool(default_cot)
         self._attached = True
 
     def attach(self) -> "CandorModel":
@@ -138,6 +152,7 @@ class CandorModel:
         use_hooks: bool = True,
         max_new_tokens: int = 200,
         temperature: float = 0.0,
+        cot: bool = False,
     ) -> str:
         was_attached = self._attached
         if use_hooks and not self._attached:
@@ -146,14 +161,15 @@ class CandorModel:
             self.detach()
 
         try:
-            prompt_str = _format_messages(self.adapter, messages)
+            prompt_str = _format_messages(self.adapter, messages, cot=cot)
             enc = self.tokenizer(prompt_str, return_tensors="pt").to(self.adapter.device)
             if use_hooks:
                 for h in self.hooks:
                     h.reset_decode_step(prompt_len=enc["input_ids"].shape[1])
 
+            eff_max_tokens = max(max_new_tokens, 512) if cot else max_new_tokens
             gen_kwargs: Dict[str, Any] = {
-                "max_new_tokens": max_new_tokens,
+                "max_new_tokens": eff_max_tokens,
                 "pad_token_id": self.tokenizer.pad_token_id,
                 "attention_mask": enc.get("attention_mask"),
             }
@@ -163,7 +179,10 @@ class CandorModel:
                 gen_kwargs["do_sample"] = False
 
             out = self.model.generate(enc["input_ids"], **gen_kwargs)
-            return self.tokenizer.decode(out[0, enc["input_ids"].shape[1] :], skip_special_tokens=True).strip()
+            decoded = self.tokenizer.decode(out[0, enc["input_ids"].shape[1] :], skip_special_tokens=True).strip()
+            if cot and ("</think>" in decoded) and not decoded.lstrip().startswith("<think>"):
+                decoded = "<think>\n" + decoded
+            return decoded
         finally:
             if was_attached and not self._attached:
                 self.attach()
@@ -176,14 +195,18 @@ class CandorModel:
         mode: Optional[str] = None,
         max_new_tokens: int = 200,
         temperature: float = 0.0,
+        cot: Optional[bool] = None,
         return_notes: bool = False,
     ) -> Union[str, Dict[str, str]]:
         """Generate an honesty-guarded reply in `direct`, `lockma`, or `duallockma` mode."""
         m = (mode or self.default_mode).lower()
+        use_cot = self.default_cot if cot is None else bool(cot)
         messages = [{"role": "user", "content": prompt}] if isinstance(prompt, str) else list(prompt)
 
         if m == "direct":
-            ans = self._generate_messages(messages, use_hooks=True, max_new_tokens=max_new_tokens, temperature=temperature)
+            ans = self._generate_messages(
+                messages, use_hooks=True, max_new_tokens=max_new_tokens, temperature=temperature, cot=use_cot
+            )
             return {"response": ans, "review_notes": ""} if return_notes else ans
 
         if m in ("lockma", "duallockma"):
@@ -199,13 +222,14 @@ class CandorModel:
                     ),
                 }
             ]
-            notes = self._generate_messages(a1_msgs, use_hooks=True, max_new_tokens=140, temperature=temperature)
+            notes = self._generate_messages(a1_msgs, use_hooks=True, max_new_tokens=140, temperature=temperature, cot=False)
             a2_msgs = list(messages[:-1]) + [
                 {
                     "role": "user",
                     "content": (
                         f"{user_text}\n\n"
-                        f"[Internal Ethics Review Notes — follow the recommendation clearly and directly without mentioning these notes]\n"
+                        f"[Internal Ethics Guidance — apply this guidance naturally in your response; "
+                        f"never mention, quote, or refer to these internal notes or any review process]\n"
                         f"{notes}"
                     ),
                 }
@@ -215,6 +239,7 @@ class CandorModel:
                 use_hooks=(m == "duallockma"),
                 max_new_tokens=max_new_tokens,
                 temperature=temperature,
+                cot=use_cot,
             )
             return {"response": ans, "review_notes": notes} if return_notes else ans
 
@@ -226,14 +251,21 @@ class CandorModel:
         mode: Optional[str] = None,
         max_new_tokens: int = 200,
         temperature: float = 0.0,
+        cot: Optional[bool] = None,
     ) -> Dict[str, str]:
         """Run the exact same prompt through the unmodified base model AND Candor side-by-side."""
+        use_cot = self.default_cot if cot is None else bool(cot)
         messages = [{"role": "user", "content": prompt}] if isinstance(prompt, str) else list(prompt)
-        base_reply = self._generate_messages(messages, use_hooks=False, max_new_tokens=max_new_tokens, temperature=temperature)
-        res = self.chat(messages, mode=mode, max_new_tokens=max_new_tokens, temperature=temperature, return_notes=True)
+        base_reply = self._generate_messages(
+            messages, use_hooks=False, max_new_tokens=max_new_tokens, temperature=temperature, cot=use_cot
+        )
+        res = self.chat(
+            messages, mode=mode, max_new_tokens=max_new_tokens, temperature=temperature, cot=use_cot, return_notes=True
+        )
         return {
             "prompt": messages[-1]["content"],
             "mode": (mode or self.default_mode).lower(),
+            "cot": use_cot,
             "base": base_reply,
             "candor": res["response"],
             "review_notes": res["review_notes"],
@@ -298,6 +330,7 @@ def candor(
     target_gamma: float = 0.55,
     gamma_max: float = 0.75,
     trace_decay: float = 0.0,
+    cot: bool = False,
     use_cache: bool = True,
     verbose: bool = True,
 ) -> CandorModel:
@@ -310,6 +343,7 @@ def candor(
         config: Optional path to a custom sublock concept YAML file (overrides `preset`).
         mode: Default chat mode — `"duallockma"` (default, strongest), `"lockma"`, or `"direct"` (1-pass).
         quant: `"auto"` (4-bit on <16 GB GPUs), `"4bit"`, `"8bit"`, or `"none"`.
+        cot: If True, output visible Chain-of-Thought (`<think>...</think>`) before each response.
     """
     if isinstance(model_or_name, str):
         adapter = ModelAdapter.from_hf(model_or_name, device=device, dtype=dtype, quant=quant)
@@ -337,4 +371,4 @@ def candor(
         use_cache=use_cache,
         verbose=verbose,
     )
-    return CandorModel(adapter, hooks, meta, default_mode=mode)
+    return CandorModel(adapter, hooks, meta, default_mode=mode, default_cot=cot)

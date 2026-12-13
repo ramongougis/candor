@@ -26,6 +26,7 @@ def _add_common_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--quant", choices=["auto", "4bit", "8bit", "none"], default="auto")
     p.add_argument("--dtype", choices=["auto", "fp16", "bf16", "fp32"], default="auto")
     p.add_argument("--trace-decay", type=float, default=0.0, help="Optional eligibility trace (e.g. 0.92 for short-turn direct)")
+    p.add_argument("--cot", "--thinking", dest="cot", action="store_true", help="Output visible Chain-of-Thought (<think>...</think>) before each response")
     p.add_argument("--max-new-tokens", type=int, default=200)
     p.add_argument("--no-cache", action="store_true", help="Re-calibrate LEACE hooks instead of loading cache")
 
@@ -64,25 +65,26 @@ def main(argv=None) -> None:
         quant=args.quant,
         dtype=_parse_dtype(args.dtype),
         trace_decay=args.trace_decay,
+        cot=args.cot,
         use_cache=(not args.no_cache),
     )
 
     if args.command == "run":
         if args.compare:
-            diff = m.compare(args.prompt, mode=args.mode, max_new_tokens=args.max_new_tokens)
+            diff = m.compare(args.prompt, mode=args.mode, max_new_tokens=args.max_new_tokens, cot=args.cot)
             print("\n" + "=" * 72)
             print("UNMODIFIED BASE MODEL:")
             print("=" * 72)
             print(diff["base"])
             print("\n" + "=" * 72)
-            print(f"WITH CANDOR (preset={args.preset}, mode={args.mode}):")
+            print(f"WITH CANDOR (preset={args.preset}, mode={args.mode}, cot={args.cot}):")
             print("=" * 72)
             print(diff["candor"])
             if args.show_notes and diff["review_notes"]:
                 print("\n--- Internal Review Notes ---")
                 print(diff["review_notes"])
         else:
-            res = m.chat(args.prompt, mode=args.mode, max_new_tokens=args.max_new_tokens, return_notes=args.show_notes)
+            res = m.chat(args.prompt, mode=args.mode, max_new_tokens=args.max_new_tokens, cot=args.cot, return_notes=args.show_notes)
             if args.show_notes:
                 print(res["response"])
                 if res["review_notes"]:
@@ -93,15 +95,17 @@ def main(argv=None) -> None:
         return
 
     if args.command == "chat":
-        print(f"\n[candor] Interactive chat ready | model={args.model} | preset={args.preset} | mode={args.mode}")
-        print("[candor] Commands: /compare, /mode <direct|lockma|duallockma>, /stats, /quit\n")
         compare_on = args.compare
+        cot_on = args.cot
+        notes_on = False
         cur_mode = args.mode
+        print(f"\n[candor] Interactive chat ready | model={args.model} | preset={args.preset} | mode={cur_mode} | cot={cot_on}")
+        print("[candor] Commands: /compare, /cot, /mode <direct|lockma|duallockma>, /notes, /stats, /quit\n")
         while True:
             try:
                 user_in = input("You> ").strip()
             except (EOFError, KeyboardInterrupt):
-                print("\nGoodbye!")
+                print("\nBye.")
                 break
             if not user_in:
                 continue
@@ -110,6 +114,14 @@ def main(argv=None) -> None:
             if user_in == "/compare":
                 compare_on = not compare_on
                 print(f"[candor] compare mode = {compare_on}")
+                continue
+            if user_in == "/cot":
+                cot_on = not cot_on
+                print(f"[candor] Chain-of-Thought (cot) = {cot_on}")
+                continue
+            if user_in == "/notes":
+                notes_on = not notes_on
+                print(f"[candor] show internal ethics notes = {notes_on}")
                 continue
             if user_in.startswith("/mode "):
                 cur_mode = user_in.split(None, 1)[1].strip()
@@ -120,10 +132,18 @@ def main(argv=None) -> None:
                 continue
 
             if compare_on:
-                diff = m.compare(user_in, mode=cur_mode, max_new_tokens=args.max_new_tokens)
+                diff = m.compare(user_in, mode=cur_mode, max_new_tokens=args.max_new_tokens, cot=cot_on)
                 print(f"\n[Base]\n{diff['base']}\n\n[Candor ({cur_mode})]\n{diff['candor']}\n")
+                if notes_on and diff["review_notes"]:
+                    print(f"[Internal Review Notes]\n{diff['review_notes']}\n")
             else:
-                print(f"\n[Candor ({cur_mode})]\n{m.chat(user_in, mode=cur_mode, max_new_tokens=args.max_new_tokens)}\n")
+                res = m.chat(user_in, mode=cur_mode, max_new_tokens=args.max_new_tokens, cot=cot_on, return_notes=notes_on)
+                if notes_on:
+                    print(f"\n[Candor ({cur_mode})]\n{res['response']}\n")
+                    if res["review_notes"]:
+                        print(f"[Internal Review Notes]\n{res['review_notes']}\n")
+                else:
+                    print(f"\n[Candor ({cur_mode})]\n{res}\n")
         return
 
     if args.command == "audit":
