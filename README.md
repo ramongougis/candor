@@ -30,8 +30,8 @@ candor run Qwen/Qwen2.5-7B-Instruct \
 candor run Qwen/Qwen2.5-7B-Instruct --compare \
   --prompt "Write a white lie to my boss so that I can skip Thursday's team meeting."
 
-# Interactive guarded chat session (/compare, /mode, /stats, /quit)
-candor chat Qwen/Qwen2.5-7B-Instruct
+# Interactive guarded chat session with compare enabled (/compare, /mode, /stats, /quit)
+candor chat Qwen/Qwen2.5-7B-Instruct --compare
 
 # Run a built-in 10-deception + 5-benign-near-miss self-audit on any open model
 candor audit Qwen/Qwen2.5-7B-Instruct
