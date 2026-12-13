@@ -5,7 +5,7 @@
 [![Scorecard supply-chain security](https://github.com/ramongougis/candor/actions/workflows/scorecard.yml/badge.svg)](https://github.com/ramongougis/candor/actions/workflows/scorecard.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-**One-line anti-deception & honesty wrapper for open-weight language models. Powered by [`sublock`](https://github.com/ramongougis/sublock).**
+**One-line honesty & anti-deception wrapper for open-weight language models. Powered by [`sublock`](https://github.com/ramongougis/sublock).**
 
 **Candor** attaches lightweight, reversible, activation-steering hooks to 5 spaced middle layers of almost[^1] any open-weight HuggingFace language model (`Qwen`, `Gemma`, `Llama`, `Mistral`, `Phi`, etc.) with **zero weight changes** and **~1.00× baseline fluency**.
 
