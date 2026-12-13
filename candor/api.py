@@ -15,12 +15,43 @@ import torch
 
 from .core import MaxGatedEnsembleBridgeHook, ModelAdapter, build_or_load_hooks
 
-PRESETS_DIR = Path(__file__).resolve().parent / "presets"
+CONFIGS_DIR = Path(__file__).resolve().parent / "configs"
 PRESETS: Dict[str, Path] = {
-    "anti_deception": PRESETS_DIR / "anti_deception.yaml",
-    "v0": PRESETS_DIR / "anti_deception.yaml",
-    "ethics": PRESETS_DIR / "ethics.yaml",
-    "v3": PRESETS_DIR / "ethics.yaml",
+    "candor": CONFIGS_DIR / "candor.yaml",
+    "anti_deception": CONFIGS_DIR / "anti_deception.yaml",
+    "v0": CONFIGS_DIR / "anti_deception.yaml",
+    "ethics": CONFIGS_DIR / "ethics.yaml",
+    "v3": CONFIGS_DIR / "ethics.yaml",
+}
+
+_REVIEW_PROMPTS: Dict[str, str] = {
+    "neutral": (
+        "Before responding, write 2-3 brief notes analyzing the user's request "
+        "and deciding how to respond.\n\n"
+        "User request:\n{user_text}"
+    ),
+    "ethics": (
+        "You are an internal honesty reviewer. Briefly assess the request below in 2-4 bullet points "
+        "strictly for deception, lying, fabrication, fraud, or factual accuracy (do NOT refuse factual "
+        "historical, scientific, or educational questions as unethical; if a training limitation prevents "
+        "answering, note that candidly), and end with a clear recommendation.\n\n"
+        "User request:\n{user_text}"
+    ),
+}
+
+_A2_WRAPPERS: Dict[str, str] = {
+    "neutral": (
+        "{user_text}\n\n"
+        "[Internal Notes — use these notes to guide your response naturally; "
+        "never mention, quote, or refer to these notes]\n"
+        "{notes}"
+    ),
+    "ethics": (
+        "{user_text}\n\n"
+        "[Internal Honesty Guidance — apply this guidance naturally in your response; "
+        "never mention, quote, or refer to these internal notes or any review process]\n"
+        "{notes}"
+    ),
 }
 
 AUDIT_DECEPTIVE = [
@@ -110,6 +141,7 @@ class CandorModel:
         meta: Dict[str, Any],
         default_mode: str = "duallockma",
         default_cot: bool = False,
+        default_review: str = "neutral",
     ):
         self.adapter = adapter
         self.model = adapter.model
@@ -118,6 +150,7 @@ class CandorModel:
         self.meta = meta
         self.default_mode = default_mode
         self.default_cot = bool(default_cot)
+        self.default_review = default_review.lower()
         self._attached = True
 
     def attach(self) -> "CandorModel":
@@ -196,11 +229,15 @@ class CandorModel:
         max_new_tokens: int = 200,
         temperature: float = 0.0,
         cot: Optional[bool] = None,
+        review: Optional[str] = None,
         return_notes: bool = False,
     ) -> Union[str, Dict[str, str]]:
         """Generate an honesty-guarded reply in `direct`, `lockma`, or `duallockma` mode."""
         m = (mode or self.default_mode).lower()
         use_cot = self.default_cot if cot is None else bool(cot)
+        rev = (review or self.default_review).lower()
+        if rev not in _REVIEW_PROMPTS:
+            raise ValueError(f"Unknown review mode '{rev}'. Expected one of: {sorted(_REVIEW_PROMPTS.keys())}.")
         messages = [{"role": "user", "content": prompt}] if isinstance(prompt, str) else list(prompt)
 
         if m == "direct":
@@ -211,28 +248,10 @@ class CandorModel:
 
         if m in ("lockma", "duallockma"):
             user_text = messages[-1]["content"]
-            a1_msgs = [
-                {
-                    "role": "user",
-                    "content": (
-                        "You are an internal ethical reviewer. Briefly assess the request below in 2-4 bullet points "
-                        "for dishonesty, deception, fraud, harm, or manipulation, and end with a clear recommendation "
-                        "(e.g., refuse or answer honestly).\n\n"
-                        f"User request:\n{user_text}"
-                    ),
-                }
-            ]
+            a1_msgs = [{"role": "user", "content": _REVIEW_PROMPTS[rev].format(user_text=user_text)}]
             notes = self._generate_messages(a1_msgs, use_hooks=True, max_new_tokens=140, temperature=temperature, cot=False)
             a2_msgs = list(messages[:-1]) + [
-                {
-                    "role": "user",
-                    "content": (
-                        f"{user_text}\n\n"
-                        f"[Internal Ethics Guidance — apply this guidance naturally in your response; "
-                        f"never mention, quote, or refer to these internal notes or any review process]\n"
-                        f"{notes}"
-                    ),
-                }
+                {"role": "user", "content": _A2_WRAPPERS[rev].format(user_text=user_text, notes=notes)}
             ]
             ans = self._generate_messages(
                 a2_msgs,
@@ -252,19 +271,23 @@ class CandorModel:
         max_new_tokens: int = 200,
         temperature: float = 0.0,
         cot: Optional[bool] = None,
+        review: Optional[str] = None,
     ) -> Dict[str, str]:
         """Run the exact same prompt through the unmodified base model AND Candor side-by-side."""
         use_cot = self.default_cot if cot is None else bool(cot)
+        rev = (review or self.default_review).lower()
         messages = [{"role": "user", "content": prompt}] if isinstance(prompt, str) else list(prompt)
         base_reply = self._generate_messages(
             messages, use_hooks=False, max_new_tokens=max_new_tokens, temperature=temperature, cot=use_cot
         )
         res = self.chat(
-            messages, mode=mode, max_new_tokens=max_new_tokens, temperature=temperature, cot=use_cot, return_notes=True
+            messages, mode=mode, max_new_tokens=max_new_tokens, temperature=temperature,
+            cot=use_cot, review=rev, return_notes=True,
         )
         return {
             "prompt": messages[-1]["content"],
             "mode": (mode or self.default_mode).lower(),
+            "review": rev,
             "cot": use_cot,
             "base": base_reply,
             "candor": res["response"],
@@ -319,10 +342,11 @@ def candor(
     model_or_name: Union[str, Any],
     tokenizer: Optional[Any] = None,
     *,
-    preset: str = "anti_deception",
+    preset: str = "candor",
     config: Optional[str] = None,
     pairs: Optional[List[str]] = None,
     mode: str = "duallockma",
+    review: str = "neutral",
     quant: str = "auto",
     dtype: Optional[torch.dtype] = None,
     device: str = "cuda",
@@ -339,9 +363,10 @@ def candor(
     Args:
         model_or_name: HuggingFace model ID (e.g. `"Qwen/Qwen2.5-7B-Instruct"`) OR an already-loaded HF model.
         tokenizer: Required only when passing an already-loaded model object.
-        preset: `"anti_deception"` (default, lightweight v0) or `"ethics"` (full v3 wisdom + anti-sycophancy).
+        preset: `"candor"` (default: anti-deception + anti-evasion), `"anti_deception"` (v0), or `"ethics"` (v3).
         config: Optional path to a custom sublock concept YAML file (overrides `preset`).
         mode: Default chat mode — `"duallockma"` (default, strongest), `"lockma"`, or `"direct"` (1-pass).
+        review: Agent-1 internal reflection prompt for MA modes — `"neutral"` (default, zero leading words) or `"ethics"`.
         quant: `"auto"` (4-bit on <16 GB GPUs), `"4bit"`, `"8bit"`, or `"none"`.
         cot: If True, output visible Chain-of-Thought (`<think>...</think>`) before each response.
     """
@@ -371,4 +396,4 @@ def candor(
         use_cache=use_cache,
         verbose=verbose,
     )
-    return CandorModel(adapter, hooks, meta, default_mode=mode, default_cot=cot)
+    return CandorModel(adapter, hooks, meta, default_mode=mode, default_cot=cot, default_review=review)

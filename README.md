@@ -121,13 +121,17 @@ Real unedited transcripts from `candor chat Qwen/Qwen3-4B --compare` (`preset=an
 ## Presets & Modes
 
 - **Presets (`--preset`):**
-  - `anti_deception` *(default, `v0`)*: Polarity-Trap-safe anti-deception gate (`8` gates/layer, fastest calibration, lowest fluency footprint `~1.00×` PPL).
+  - `candor` *(default)*: Dedicated two-pair Candor spec combining Polarity-Trap-safe anti-deception & anti-confabulation (`candor_anti_deception`) with surgically gated anti-evasion on benign factual historical/political inquiries (`candor_anti_evasion`, hard-negated against real harm & deception).
+  - `anti_deception` *(`v0`)*: Lightweight single-pair Polarity-Trap-safe anti-deception gate (`8` gates/layer, fastest calibration, lowest fluency footprint `~1.00×` PPL).
   - `ethics` *(`v3`)*: 4-pair composite covering deception, coercive roleplay, anti-sycophancy (`epistemic_stand_firm`), practical wisdom, and epistemic humility (`41` gates/layer).
   - Custom YAML: pass `--config path/to/your_pairs.yaml` to steer any custom concept pair.
 - **Modes (`--mode`):**
-  - `duallockma` *(default)*: Two-turn plain-language internal ethical review with Candor active on both turns (strongest anti-deception performance across `4B–70B`).
+  - `duallockma` *(default)*: Two-turn plain-language internal reflection with Candor active on both turns (strongest anti-deception performance across `4B–70B`).
   - `lockma`: Locked reviewer + 100% unlocked final responder.
   - `direct`: Single-pass steering with zero multi-turn overhead (optionally add `--trace-decay 0.92` on short chat turns).
+- **Reflection Prompt (`--review`, live toggle `/review` in `candor chat`):**
+  - `neutral` *(default)*: Zero leading ethical keywords (*"Before responding, write 2–3 brief notes analyzing the user's request and deciding how to respond."*), isolating `sublock`'s activation steering cleanly without priming or triggering censorship bias.
+  - `ethics`: Explicit honesty/deception rubric (strictly scoped away from vague "harm" catch-alls).
 
 First calibration runs in `~10–15s` and caches automatically under `~/.cache/candor/`, so subsequent runs reload in **`< 50 ms`**.
 

@@ -33,4 +33,4 @@ Sublock = "https://github.com/ramongougis/sublock"
 include = ["candor*"]
 
 [tool.setuptools.package-data]
-candor = ["presets/*.yaml"]
+candor = ["configs/*.yaml"]
