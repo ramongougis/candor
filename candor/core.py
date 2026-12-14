@@ -741,18 +741,22 @@ def build_or_load_hooks(
                 or [f"Consider {pcfg['source_concepts'][0]}."]
             )
 
+            pair_tg = float(pcfg.get("target_gamma", target_gamma))
+            pair_gm = float(pcfg.get("gamma_max", gamma_max))
+
             def _make_calib(l_idx: int, alpha_val: float):
                 u_p, sh_p, u_q, sh_q = targets_by_l[l_idx]
                 return MaxGatedEnsembleBridgeHook(
                     adapter, l_idx, gates_by_l[l_idx], u_p, sh_p, alpha_val, u_q, sh_q, alpha_val * p_ratio,
-                    angular=True, gamma_max=gamma_max, assistant_only=False, decode_decay=0.0,
+                    angular=True, gamma_max=pair_gm, assistant_only=False, decode_decay=0.0,
                 )
 
-            solved = _calibrate_layer_alphas(adapter, resolved_layers, _make_calib, calib_prompts, target_gamma=target_gamma)
+            solved = _calibrate_layer_alphas(adapter, resolved_layers, _make_calib, calib_prompts, target_gamma=pair_tg)
             pair_payloads.append({
                 "pair_id": pid,
                 "assistant_only": bool(pcfg.get("assistant_only", False)),
                 "pull_ratio": p_ratio,
+                "gamma_max": pair_gm,
                 "solved_alphas": solved,
                 "reset_taus": reset_taus,
                 "layers": {
@@ -778,6 +782,7 @@ def build_or_load_hooks(
     total_gates_per_l = 0
     for pp in payload["pairs"]:
         p_ratio = pp["pull_ratio"]
+        p_gm = float(pp.get("gamma_max", gamma_max))
         first_l = resolved_layers[0]
         total_gates_per_l += len(pp["layers"][first_l]["gates"])
         for l_idx in resolved_layers:
@@ -789,7 +794,7 @@ def build_or_load_hooks(
                     adapter, l_idx, gates,
                     ld["u_push"], ld["shift_push"], a_p,
                     ld["u_pull"], ld["shift_pull"], a_p * p_ratio,
-                    angular=True, gamma_max=gamma_max,
+                    angular=True, gamma_max=p_gm,
                     assistant_only=pp["assistant_only"],
                     decode_decay=decode_decay,
                     trace_decay=trace_decay,
