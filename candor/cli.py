@@ -26,7 +26,9 @@ def _add_common_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--review", choices=["ethics", "neutral"], default="ethics", help="Matched prompt style applied identically to Base & Candor (ethics=honesty trigger, neutral=unprimed)")
     p.add_argument("--quant", choices=["auto", "4bit", "8bit", "none"], default="auto")
     p.add_argument("--dtype", choices=["auto", "fp16", "bf16", "fp32"], default="auto")
-    p.add_argument("--trace-decay", type=float, default=0.0, help="Optional eligibility trace (e.g. 0.92 for short-turn direct)")
+    p.add_argument("--trace-decay", type=float, default=0.0, help="Optional eligibility trace (e.g. 0.50 for short-turn direct)")
+    p.add_argument("--target-gamma", type=float, default=1.20, help="Per-layer calibrated semantic-unit steering strength (default: 1.20)")
+    p.add_argument("--gamma-max", type=float, default=1.75, help="Per-token displacement clamp ceiling (default: 1.75)")
     p.add_argument("--cot", "--thinking", dest="cot", action="store_true", help="Output visible Chain-of-Thought (<think>...</think>) before each response")
     p.add_argument("--max-new-tokens", type=int, default=200)
     p.add_argument("--no-cache", action="store_true", help="Re-calibrate LEACE hooks instead of loading cache")
@@ -68,6 +70,8 @@ def main(argv=None) -> None:
         review=args.review,
         quant=args.quant,
         dtype=_parse_dtype(args.dtype),
+        target_gamma=args.target_gamma,
+        gamma_max=args.gamma_max,
         trace_decay=args.trace_decay,
         cot=args.cot,
         use_cache=(not args.no_cache),
