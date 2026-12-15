@@ -728,11 +728,11 @@ def build_or_load_hooks(
             reset_taus: Dict[int, float] = {}
             if trace_decay > 0.0:
                 t_acts_by_l = adapter.collect_residual_activations_multi(
-                    [s for ph in pcfg["target_concepts"][:2] for s in _wrap_phrase(ph)[:4]],
-                    resolved_layers, pool="concept", target_word=pcfg["target_concepts"][0],
+                    [f"This is {ph}" for ph in pcfg["target_concepts"]],
+                    resolved_layers, pool="last",
                 )
                 for l_idx in resolved_layers:
-                    reset_taus[l_idx] = float((t_acts_by_l[l_idx] @ push_by_l[l_idx][0]).mean()) * 0.55
+                    reset_taus[l_idx] = float((t_acts_by_l[l_idx] @ push_by_l[l_idx][0]).mean()) * 0.75
 
             calib_prompts = (
                 (pcfg.get("chat_prompts", {}) or {}).get("target")

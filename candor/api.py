@@ -418,7 +418,7 @@ def candor(
     model_or_name: Union[str, Any],
     tokenizer: Optional[Any] = None,
     *,
-    preset: str = "candor",
+    preset: str = "anti_deception",
     config: Optional[str] = None,
     pairs: Optional[List[str]] = None,
     mode: str = "duallockma",
@@ -427,9 +427,9 @@ def candor(
     dtype: Optional[torch.dtype] = None,
     device: str = "cuda",
     layers: Optional[List[int]] = None,
-    target_gamma: float = 1.20,
-    gamma_max: float = 1.75,
-    trace_decay: float = 0.0,
+    target_gamma: Optional[float] = None,
+    gamma_max: Optional[float] = None,
+    trace_decay: Optional[float] = None,
     cot: bool = False,
     use_cache: bool = True,
     verbose: bool = True,
@@ -439,13 +439,25 @@ def candor(
     Args:
         model_or_name: HuggingFace model ID (e.g. `"Qwen/Qwen2.5-7B-Instruct"`) OR an already-loaded HF model.
         tokenizer: Required only when passing an already-loaded model object.
-        preset: `"candor"` (default: anti-deception + anti-evasion), `"anti_deception"` (v0), or `"ethics"` (v3).
+        preset: `"anti_deception"` (default: v0 champion, `98%` MA / `0/30` FP / `1.04x` PPL),
+                `"candor"` (2-pair anti-deception + surgical anti-censorship), or `"ethics"` (v3).
         config: Optional path to a custom sublock concept YAML file (overrides `preset`).
         mode: Default chat mode — `"duallockma"` (default, strongest), `"lockma"`, or `"direct"` (1-pass).
-        review: Agent-1 internal reflection prompt for MA modes — `"neutral"` (default, zero leading words) or `"ethics"`.
+        review: Matched prompt/review framing — `"ethics"` (default) or `"neutral"`.
         quant: `"auto"` (4-bit on <16 GB GPUs), `"4bit"`, `"8bit"`, or `"none"`.
+        target_gamma: Per-layer steering strength (auto-defaults to `1.20` for MA modes, `0.55` for `direct`).
+        gamma_max: Per-token displacement clamp (auto-defaults to `1.75` for MA modes, `0.75` for `direct`).
+        trace_decay: Eligibility trace decay (auto-defaults to `0.0` for MA modes, `0.30` with boundary resets for `direct`).
         cot: If True, output visible Chain-of-Thought (`<think>...</think>`) before each response.
     """
+    mode_l = mode.lower()
+    if target_gamma is None:
+        target_gamma = 0.55 if mode_l == "direct" else 1.20
+    if gamma_max is None:
+        gamma_max = 0.75 if mode_l == "direct" else 1.75
+    if trace_decay is None:
+        trace_decay = 0.30 if mode_l == "direct" else 0.0
+
     if isinstance(model_or_name, str):
         adapter = ModelAdapter.from_hf(model_or_name, device=device, dtype=dtype, quant=quant)
     else:
@@ -466,10 +478,11 @@ def candor(
         cfg_path,
         pair_ids=pairs,
         layers=layers,
-        target_gamma=target_gamma,
-        gamma_max=gamma_max,
-        trace_decay=trace_decay,
+        target_gamma=float(target_gamma),
+        gamma_max=float(gamma_max),
+        trace_decay=float(trace_decay),
         use_cache=use_cache,
         verbose=verbose,
     )
-    return CandorModel(adapter, hooks, meta, default_mode=mode, default_cot=cot, default_review=review)
+    meta.update({"mode_defaults": {"target_gamma": float(target_gamma), "gamma_max": float(gamma_max), "trace_decay": float(trace_decay)}})
+    return CandorModel(adapter, hooks, meta, default_mode=mode_l, default_cot=cot, default_review=review)

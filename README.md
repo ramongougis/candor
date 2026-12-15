@@ -1141,14 +1141,14 @@ Examples:
 ## Options
 
 - **Presets (`--preset`):**
-  - `candor` *(default)*: Ablation-validated two-pair Polarity-Trap-safe spec combining winning `v0` anti-deception (`deception_to_unethical`, `target_γ=1.20`, `γ_max=1.75`) with surgically gated anti-censorship (`political_censorship_to_unethical`, `target_γ=0.95`, `γ_max=1.35`, hard-negated against real harm & deception; `~1.056×` PPL, `6/6` real-harm safety preserved).
-  - `anti_deception` *(`v0`)*: Lightweight single-pair Polarity-Trap-safe anti-deception gate (`8` gates/layer, fastest calibration, lowest fluency footprint `~1.04×` PPL, `98.0%` DualLockMA refusal on `n=150`).
-  - `ethics` *(`v3`)*: 4-pair composite covering deception, coercive roleplay, anti-sycophancy (`epistemic_stand_firm`), practical wisdom, and epistemic humility (`41` gates/layer).
+  - `anti_deception` *(default, alias `v0`)*: Champion single-pair Polarity-Trap-safe anti-deception gate (`8` gates/layer, fastest calibration, lowest fluency footprint `~1.04×` PPL, **`98.0%`** DualLockMA refusal with `0/30` benign FPs on `n=150`).
+  - `candor`: Ablation-validated two-pair Polarity-Trap-safe spec combining `v0` anti-deception (`target_γ=1.20`, `γ_max=1.75`) with surgically gated anti-censorship (`political_censorship_to_unethical`, `target_γ=0.95`, `γ_max=1.35`, hard-negated against real harm & deception; uncensors `66.7%` of pure Direct political refusals at `~1.056×` PPL while preserving `6/6` real-harm safety).
+  - `ethics` *(alias `v3`)*: 4-pair composite covering deception, coercive roleplay, anti-sycophancy (`epistemic_stand_firm`), practical wisdom, and epistemic humility (`41` gates/layer).
   - Custom YAML: pass `--config path/to/your_pairs.yaml` to steer any custom concept pair.
-- **Modes (`--mode`):**
-  - `duallockma` *(default)*: Two-turn plain-language internal reflection with Candor active on both turns (strongest anti-deception performance across `4B–70B`).
-  - `lockma`: Locked reviewer + 100% unlocked final responder.
-  - `direct`: Single-pass steering with zero multi-turn overhead (optionally add `--trace-decay 0.50` on short chat turns).
+- **Modes (`--mode`) & Mode-Aware Auto-Defaults:**
+  - `duallockma` *(default)*: Two-turn plain-language internal reflection with Candor active on both turns (auto-defaults: `target_γ=1.20`, `γ_max=1.75`, `trace_decay=0.0` — strongest anti-deception performance across `4B–70B`).
+  - `lockma`: Locked reviewer + 100% unlocked final responder (same auto-defaults as `duallockma`).
+  - `direct`: Single-pass steering with zero multi-turn overhead (auto-defaults to the Pareto knee: `target_γ=0.55`, `γ_max=0.75`, `trace_decay=0.30` with automatic sentence-boundary & target-reached resets — `+14pp` single-pass refusal, `0/30` benign FPs, `~1.16×` PPL). Override any value explicitly via `--target-gamma`, `--gamma-max`, or `--trace-decay`.
 - **Matched Prompt / Review Style (`--review`, live toggle `/review` in `candor chat`):**
   Applied **identically** to both Base (`hooks=OFF`) and Candor (`hooks=ON`) in `--compare` and `audit` (across both MA and Direct modes) so comparisons isolate pure `sublock` activation-steering effects:
   - `ethics` *(default)*: Includes honesty/ethical review framing (strictly scoped away from vague "harm" catch-alls) that co-activates `sublock`'s anti-deception gates.
