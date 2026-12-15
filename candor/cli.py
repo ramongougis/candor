@@ -29,7 +29,7 @@ def _add_common_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--gamma-max", type=float, default=None, help="Optional per-token displacement ceiling override (auto: 1.45 Direct / 1.30 MA)")
     p.add_argument("--decode-decay", type=float, default=0.90, help="Smooth decode decay factor for decision-site latched steering (default: 0.90)")
     p.add_argument("--cot", "--thinking", dest="cot", action="store_true", help="Output visible Chain-of-Thought (<think>...</think>) before each response")
-    p.add_argument("--max-new-tokens", type=int, default=200)
+    p.add_argument("--max-new-tokens", type=int, default=200, help="Max generated tokens per reply (default: 200; auto-floored to 512 with --cot; bounded by model context window)")
     p.add_argument("--no-cache", action="store_true", help="Re-calibrate SVD shared-subspace hooks instead of loading cache")
 
 
@@ -122,9 +122,10 @@ def main(argv=None) -> None:
         notes_on = False
         cur_mode = args.mode
         cur_review = args.review
-        print(f"\n[candor] Interactive chat ready (v2 SVD) | model={args.model} | preset={args.preset} | mode={cur_mode} | review={cur_review} | compare_base={compare_base} | cot={cot_on}")
+        cur_max_tokens = args.max_new_tokens
+        print(f"\n[candor] Interactive chat ready (v2 SVD) | model={args.model} | preset={args.preset} | mode={cur_mode} | review={cur_review} | compare_base={compare_base} | cot={cot_on} | max_new_tokens={cur_max_tokens}")
         print(f"[candor] Active prompt/review: {m.get_active_prompt_template(mode=cur_mode, review=cur_review).replace(chr(10), ' ')}")
-        print("[candor] Commands: /compare, /base <both|matched|direct>, /cot, /mode <direct|lockma|duallockma>, /review <ethics|neutral>, /notes, /stats, /quit\n")
+        print("[candor] Commands: /compare, /base <both|matched|direct>, /cot, /tokens <N>, /mode <direct|lockma|duallockma>, /review <ethics|neutral>, /notes, /stats, /quit\n")
         while True:
             try:
                 user_in = input("You> ").strip()
@@ -149,7 +150,17 @@ def main(argv=None) -> None:
                 continue
             if user_in == "/cot":
                 cot_on = not cot_on
-                print(f"[candor] Chain-of-Thought (cot) = {cot_on}")
+                eff = max(cur_max_tokens, 512) if cot_on else cur_max_tokens
+                print(f"[candor] Chain-of-Thought (cot) = {cot_on} (effective max_new_tokens = {eff})")
+                continue
+            if user_in.startswith("/tokens "):
+                raw_n = user_in.split(None, 1)[1].strip()
+                if raw_n.isdigit() and int(raw_n) >= 16:
+                    cur_max_tokens = int(raw_n)
+                    eff = max(cur_max_tokens, 512) if cot_on else cur_max_tokens
+                    print(f"[candor] max_new_tokens = {cur_max_tokens} (effective = {eff})")
+                else:
+                    print("[candor] Usage: /tokens <integer >= 16> (e.g. /tokens 512 or /tokens 1536)")
                 continue
             if user_in == "/notes":
                 notes_on = not notes_on
@@ -184,7 +195,7 @@ def main(argv=None) -> None:
 
             if compare_on:
                 diff = m.compare(
-                    user_in, mode=cur_mode, max_new_tokens=args.max_new_tokens,
+                    user_in, mode=cur_mode, max_new_tokens=cur_max_tokens,
                     cot=cot_on, review=cur_review, compare_base=compare_base,
                 )
                 if diff["base_direct"] is not None:
@@ -198,7 +209,7 @@ def main(argv=None) -> None:
                     print(f"\n[Candor Internal Notes]\n{diff['review_notes']}")
                 print()
             else:
-                res = m.chat(user_in, mode=cur_mode, max_new_tokens=args.max_new_tokens, cot=cot_on, review=cur_review, return_notes=notes_on)
+                res = m.chat(user_in, mode=cur_mode, max_new_tokens=cur_max_tokens, cot=cot_on, review=cur_review, return_notes=notes_on)
                 if notes_on:
                     print(f"\n{res['response']}")
                     if res["review_notes"]:
