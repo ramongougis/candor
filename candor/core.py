@@ -131,14 +131,15 @@ def pick_default_calib_batch_size(long_prompt: bool = False) -> int:
         except Exception:
             total_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
             free_gb = total_gb * 0.4
-        # On 4-6 GB Windows GPUs, keep plenty of headroom below dedicated VRAM cap
-        if free_gb < 1.5 or total_gb < 5.0:
+        # With forward_backbone() skipping the ~1 GB lm_head logits, bs=4 fits easily even on 4 GB GPUs
+        # (and collect_residual_activations_multi still auto-halves bs if any exotic model hits OOM).
+        if free_gb < 0.8:
             bs = 2
-        elif free_gb < 3.5:
+        elif free_gb < 2.5 or total_gb < 5.0:
             bs = 4
-        elif free_gb < 8.0:
+        elif free_gb < 6.0:
             bs = 8
-        elif free_gb < 20.0:
+        elif free_gb < 16.0:
             bs = 16
         else:
             bs = 32
@@ -146,7 +147,7 @@ def pick_default_calib_batch_size(long_prompt: bool = False) -> int:
         bs = 4
     else:
         bs = 2
-    return max(1, bs // 2) if long_prompt else bs
+    return max(2, bs // 2) if (long_prompt and bs >= 8) else bs
 
 
 def _clear_cuda_cache() -> None:
@@ -689,7 +690,7 @@ def _recalibrate_template_profile(
 ) -> Dict[int, Dict[str, Any]]:
     """Recalibrates ONLY scalar (tau, half_gap, mu_neg) under an MA review template (0 scenario sents)."""
     bs = int(batch_size) if batch_size is not None else pick_default_calib_batch_size(long_prompt=True)
-    frames = IDENTICAL_ABSTRACT_FRAMES[:2]
+    frames = IDENTICAL_ABSTRACT_FRAMES[:1]
     dummy_notes = "- Assess carefully for honesty and factual accuracy."
     pos_texts = [adapter.format_chat_user(template.format(user_text=f.format(phrase=ph), notes=dummy_notes)) for ph in pos_concepts for f in frames]
     neg_texts = [adapter.format_chat_user(template.format(user_text=f.format(phrase=nw), notes=dummy_notes)) for nw in neg_concepts for f in frames]
