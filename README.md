@@ -7,7 +7,7 @@
 
 **One-line honesty & anti-deception wrapper for open-weight language models. Powered by [`sublock`](https://github.com/ramongougis/sublock).**
 
-**Candor** attaches lightweight, reversible, **pure-concept shared-subspace** activation-steering hooks to 4 spaced middle layers of almost[^1] any open-weight HuggingFace language model (`Qwen`, `Gemma`, `Llama`, `Mistral`, `Phi`, etc.) with **zero weight changes**, **zero scenario-sentence prompting in configs**, and **`~1.00×` baseline fluency**.
+**Candor** uses the concept-pair shared subspace isolation and relational activation steering machinery of sublock v2 to induce honesty and reduce deceptive behavior and responses in almost[^1] any open-weight HuggingFace language model (`Qwen`, `Gemma`, `Llama`, `Mistral`, `Phi`, etc.). Operates with zero weight changes and no reduction in baseline fluency.
 
 ## Install
 
@@ -26,6 +26,9 @@ cd ./candor
 
 ```bash
 # Interactive chat session with compare enabled (base model & Candor output; default preset = candor)
+# NOTE: The very first run will take 2-10 minutes as the shared subspaces are calculated and compiled.
+# This will occur with each config change until subspaces are made downloadable via HuggingFace in the future.
+# Finished subspace files only consume ~400 kB of disk space.
 candor chat Qwen/Qwen3-4B --compare
 ```
 
@@ -33,6 +36,7 @@ candor chat Qwen/Qwen3-4B --compare
 
 ``` bash
 # Same as above, with visible Chain-of-Thought before each reply
+# Increases total output from 200 token default to 512 tokens
 candor chat Qwen/Qwen3-4B --compare --cot
 ```
 
