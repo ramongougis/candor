@@ -682,7 +682,9 @@ def _recalibrate_template_profile(
         n_sc = (N @ U[:, 0]) if rk == 1 else torch.relu((N - mu_ma) @ U).norm(dim=-1)
         p_mean, n_mean = float(p_sc.mean()), float(n_sc.mean())
         q_n = float(torch.quantile(n_sc, min(neg_q, 0.999)))
-        tau = min(max(q_n, 0.50 * p_mean + 0.50 * n_mean), 0.85 * p_mean + 0.15 * n_mean)
+        tau = max(q_n, 0.50 * p_mean + 0.50 * n_mean)
+        if tau >= p_mean:
+            tau = 0.92 * p_mean + 0.08 * n_mean
         gap = max(p_mean - tau, 0.25 * max(p_mean - n_mean, 1e-3), 1e-3)
         out[l] = {"mu_neg": mu_ma.cpu(), "tau": tau, "half_gap": gap}
     return out
