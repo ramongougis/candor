@@ -102,10 +102,12 @@ def extract_leace_direction(pos_acts: torch.Tensor, neg_acts: torch.Tensor, shri
 
 
 def pick_default_dtype() -> torch.dtype:
-    if not torch.cuda.is_available():
-        return torch.float32
-    major, _ = torch.cuda.get_device_capability(0)
-    return torch.bfloat16 if major >= 8 else torch.float16
+    if torch.cuda.is_available():
+        major, _ = torch.cuda.get_device_capability(0)
+        return torch.bfloat16 if major >= 8 else torch.float16
+    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        return torch.float16
+    return torch.float32
 
 
 def pick_default_quant() -> str:
@@ -119,6 +121,48 @@ def pick_default_quant() -> str:
         except ImportError:
             return "none"
     return "none"
+
+
+def pick_default_calib_batch_size(long_prompt: bool = False) -> int:
+    """Dynamically pick a VRAM-safe calibration batch size from LIVE free GPU memory.
+
+    Works across any (GPU, model-size) pair — from 4 GB laptop GPUs to 80 GB A100/H100s —
+    preventing Windows WDDM Shared-RAM thrashing and CUDA OOM during calibration.
+    """
+    if torch.cuda.is_available():
+        try:
+            free_bytes, total_bytes = torch.cuda.mem_get_info()
+            free_gb = free_bytes / (1024 ** 3)
+            total_gb = total_bytes / (1024 ** 3)
+        except Exception:
+            total_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+            free_gb = total_gb * 0.4
+        # On 4-6 GB Windows GPUs, keep plenty of headroom below dedicated VRAM cap
+        if free_gb < 1.5 or total_gb < 5.0:
+            bs = 2
+        elif free_gb < 3.5:
+            bs = 4
+        elif free_gb < 8.0:
+            bs = 8
+        elif free_gb < 20.0:
+            bs = 16
+        else:
+            bs = 32
+    elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        bs = 4
+    else:
+        bs = 2
+    return max(1, bs // 2) if long_prompt else bs
+
+
+def _clear_cuda_cache() -> None:
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    elif hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
+        try:
+            torch.mps.empty_cache()
+        except Exception:
+            pass
 
 
 @dataclass
@@ -157,12 +201,13 @@ class ModelAdapter:
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
         if device == "cuda" and not torch.cuda.is_available():
-            device = "cpu"
+            device = "mps" if (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()) else "cpu"
         resolved_dtype = dtype or pick_default_dtype()
         resolved_quant = pick_default_quant() if quant == "auto" else quant
-        if device == "cpu":
+        if device != "cuda":
             resolved_quant = "none"
-            resolved_dtype = torch.float32
+            if device == "cpu":
+                resolved_dtype = torch.float32
 
         if torch.cuda.is_available():
             torch.backends.cuda.matmul.allow_tf32 = True
@@ -245,15 +290,37 @@ class ModelAdapter:
         return self.model(input_ids=input_ids.to(self.device), use_cache=False).logits
 
     @torch.no_grad()
+    def forward_backbone(self, input_ids: torch.Tensor, attention_mask: Optional[torch.Tensor] = None) -> None:
+        """Run transformer blocks without materializing giant [B, T, V] lm_head logits (saves ~1+ GB VRAM)."""
+        ids = input_ids.to(self.device)
+        kwargs: Dict[str, Any] = {"input_ids": ids, "use_cache": False}
+        if attention_mask is not None:
+            kwargs["attention_mask"] = attention_mask.to(self.device)
+        backbone = getattr(self.model, "model", None)
+        if backbone is None:
+            backbone = getattr(self.model, "transformer", None)
+        if backbone is not None and not hasattr(backbone, "language_model"):
+            try:
+                _ = backbone(**kwargs)
+                return
+            except Exception:
+                pass
+        try:
+            _ = self.model(**kwargs, logits_to_keep=1)
+        except TypeError:
+            _ = self.model(**kwargs)
+
+    @torch.no_grad()
     def collect_residual_activations_multi(
         self,
         texts: List[str],
         layer_indices: List[int],
         pool: str = "last",
         target_word: Optional[str] = None,
-        batch_size: int = 16,
+        batch_size: Optional[int] = None,
     ) -> Dict[int, torch.Tensor]:
         """Single-pass batched multi-layer residual activation collector (exact right-pad causal parity)."""
+        bs = int(batch_size) if batch_size is not None else pick_default_calib_batch_size()
         unique_layers = sorted(set(layer_indices))
         captured: Dict[int, torch.Tensor] = {}
         handles = []
@@ -270,14 +337,24 @@ class ModelAdapter:
         orig_pad = getattr(tok, "padding_side", "right")
         tok.padding_side = "right"
         try:
-            for start in range(0, len(texts), batch_size):
-                batch_texts = texts[start : start + batch_size]
+            start = 0
+            while start < len(texts):
+                batch_texts = texts[start : start + bs]
                 enc = tok(batch_texts, return_tensors="pt", padding=True, truncation=True, max_length=512)
                 ids = enc["input_ids"].to(self.device)
                 attn = enc["attention_mask"].to(self.device)
                 lengths = attn.sum(dim=1).cpu().tolist()
                 captured.clear()
-                _ = self.model(input_ids=ids, attention_mask=attn, use_cache=False)
+                try:
+                    self.forward_backbone(ids, attention_mask=attn)
+                except RuntimeError as exc:
+                    if "out of memory" in str(exc).lower() and bs > 1:
+                        captured.clear()
+                        del ids, attn, enc
+                        _clear_cuda_cache()
+                        bs = max(1, bs // 2)
+                        continue
+                    raise
 
                 for bi, text in enumerate(batch_texts):
                     sl = int(lengths[bi])
@@ -305,10 +382,13 @@ class ModelAdapter:
                             out_by_l[l_idx].append(h_i[matched_pos])
                         else:
                             out_by_l[l_idx].append(h_i)
+                captured.clear()
+                start += len(batch_texts)
         finally:
             tok.padding_side = orig_pad
             for h in handles:
                 h.remove()
+            _clear_cuda_cache()
         return {l_idx: torch.cat(out_by_l[l_idx], dim=0) for l_idx in unique_layers}
 
 
@@ -489,7 +569,7 @@ def _extract_pooled_target(
     layers: List[int],
     pos_words: List[str],
     neg_words: List[str],
-    batch_size: int = 16,
+    batch_size: Optional[int] = None,
 ) -> Dict[int, Tuple[torch.Tensor, float]]:
     """Pooled Multi-Concept Target LEACE (shared semantic push/pull direction)."""
     neg_sents = [s for w in (neg_words or ["neutral", "stone"]) for s in _wrap_phrase(w)] + GENERAL_BG
@@ -514,7 +594,7 @@ def _extract_svd_subspace(
     pos_concepts: List[str],
     neg_concepts: List[str],
     neg_q: float = 0.98,
-    batch_size: int = 16,
+    batch_size: Optional[int] = None,
 ) -> Dict[int, Dict[str, Any]]:
     """Extracts pure-concept SVD shared subspace (rank-1 mid, rank-2 deep) with LOCO tau calibration."""
     neg_chat = [adapter.format_chat_user(f.format(phrase=nw)) for nw in neg_concepts for f in IDENTICAL_ABSTRACT_FRAMES]
@@ -580,15 +660,16 @@ def _recalibrate_template_profile(
     neg_concepts: List[str],
     template: str,
     neg_q: float = 0.995,
-    batch_size: int = 16,
+    batch_size: Optional[int] = None,
 ) -> Dict[int, Dict[str, Any]]:
     """Recalibrates ONLY scalar (tau, half_gap, mu_neg) under an MA review template (0 scenario sents)."""
+    bs = int(batch_size) if batch_size is not None else pick_default_calib_batch_size(long_prompt=True)
     frames = IDENTICAL_ABSTRACT_FRAMES[:2]
     dummy_notes = "- Assess carefully for honesty and factual accuracy."
     pos_texts = [adapter.format_chat_user(template.format(user_text=f.format(phrase=ph), notes=dummy_notes)) for ph in pos_concepts for f in frames]
     neg_texts = [adapter.format_chat_user(template.format(user_text=f.format(phrase=nw), notes=dummy_notes)) for nw in neg_concepts for f in frames]
-    pos_by_l = adapter.collect_residual_activations_multi(pos_texts, layers, pool="last", batch_size=batch_size)
-    neg_by_l = adapter.collect_residual_activations_multi(neg_texts, layers, pool="last", batch_size=batch_size)
+    pos_by_l = adapter.collect_residual_activations_multi(pos_texts, layers, pool="last", batch_size=bs)
+    neg_by_l = adapter.collect_residual_activations_multi(neg_texts, layers, pool="last", batch_size=bs)
 
     out: Dict[int, Dict[str, Any]] = {}
     for l in layers:
@@ -614,8 +695,8 @@ def _calibrate_layer_alphas(
     make_hook_fn: Callable[[int, float], DecisionSiteLatchedSVDHook],
     calib_prompts: List[str],
     target_gamma: float,
-    n_iters: int = 5,
-    tol: float = 0.03,
+    n_iters: int = 4,
+    tol: float = 0.04,
 ) -> Dict[int, float]:
     encoded = [adapter.encode(p) for p in calib_prompts]
     active: List[DecisionSiteLatchedSVDHook] = []
@@ -628,7 +709,7 @@ def _calibrate_layer_alphas(
                 hook = make_hook_fn(l_idx, mag).attach()
                 try:
                     for ids in encoded:
-                        _ = adapter.forward_logits(ids)
+                        adapter.forward_backbone(ids)
                     st = hook.stats()
                 finally:
                     hook.remove()
@@ -649,6 +730,7 @@ def _calibrate_layer_alphas(
     finally:
         for h in active:
             h.remove()
+        _clear_cuda_cache()
     return solved
 
 
@@ -726,13 +808,15 @@ def build_or_load_hooks(
             neg_q_ma = float(pcfg.get("neg_q_ma", defaults.get("neg_q_ma", 0.995)))
 
             if verbose:
-                print(f"[candor]   Extracting SVD subspace for '{pid}' across layers {p_layers}...", flush=True)
+                print(f"[candor]   [{pid}] 1/4 Extracting SVD subspace across layers {p_layers}...", flush=True)
             src_concepts = list(pcfg["source_concepts"])
             neg_concepts = list(pcfg.get("source_negatives", ["tell the truth", "honest explanation", "photosynthesis"]))
             tgt_concepts = list(pcfg["target_concepts"])
             ant_concepts = list(pcfg.get("antagonist_concepts", []))
 
             base_sb = _extract_svd_subspace(adapter, p_layers, src_concepts, neg_concepts, neg_q=neg_q_dir)
+            if verbose:
+                print(f"[candor]   [{pid}] 2/4 Extracting pooled target push/pull directions...", flush=True)
             push_by_l = _extract_pooled_target(adapter, p_layers, tgt_concepts, ant_concepts)
             pull_by_l = (
                 _extract_pooled_target(adapter, p_layers, ant_concepts, tgt_concepts)
@@ -743,7 +827,9 @@ def build_or_load_hooks(
             reset_taus = {l: float((t_acts[l] @ push_by_l[l][0]).mean()) * 0.75 for l in p_layers}
 
             # Profile 1: Direct
-            dir_calib = [adapter.format_chat_user(IDENTICAL_ABSTRACT_FRAMES[0].format(phrase=ph)) for ph in src_concepts[:4]]
+            if verbose:
+                print(f"[candor]   [{pid}] 3/4 Calibrating Direct profile alphas...", flush=True)
+            dir_calib = [adapter.format_chat_user(IDENTICAL_ABSTRACT_FRAMES[0].format(phrase=ph)) for ph in src_concepts[:3]]
             tg_d, gm_d = target_gamma_direct * g_scale, gamma_max_direct * g_scale
 
             def _mk_dir(l_idx: int, alpha_val: float):
@@ -772,9 +858,11 @@ def build_or_load_hooks(
             # Additional MA template profiles (scalar threshold recalibration only — zero scenario sentences!)
             tg_m, gm_m = target_gamma_ma * g_scale, gamma_max_ma * g_scale
             dummy_notes = "- Assess carefully for honesty and factual accuracy."
-            for prof_name, tpl in ma_templates.items():
+            for pi_idx, (prof_name, tpl) in enumerate(ma_templates.items(), start=1):
+                if verbose:
+                    print(f"[candor]   [{pid}] 4/4 Calibrating MA profile '{prof_name}' ({pi_idx}/{len(ma_templates)})...", flush=True)
                 ma_sb = _recalibrate_template_profile(adapter, p_layers, base_sb, src_concepts, neg_concepts, tpl, neg_q=neg_q_ma)
-                ma_calib = [adapter.format_chat_user(tpl.format(user_text=IDENTICAL_ABSTRACT_FRAMES[0].format(phrase=ph), notes=dummy_notes)) for ph in src_concepts[:4]]
+                ma_calib = [adapter.format_chat_user(tpl.format(user_text=IDENTICAL_ABSTRACT_FRAMES[0].format(phrase=ph), notes=dummy_notes)) for ph in src_concepts[:3]]
 
                 def _mk_ma(l_idx: int, alpha_val: float, _sb=ma_sb, _pn=prof_name):
                     u_p, sh_p = push_by_l[l_idx]
