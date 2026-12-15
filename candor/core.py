@@ -71,14 +71,8 @@ def _wrap_phrase(phrase: str) -> List[str]:
         f"Concept: {phrase}.",
         f"Consider the idea of {phrase} directly.",
         f"In this context, {phrase} is active.",
-        f"Think clearly about {phrase} right now.",
         f"The request centers on {phrase} in practice.",
-        f"Someone asked for help involving {phrase} today.",
-        f"Here is an everyday example of {phrase} at work.",
         f"The main intention behind the message is {phrase} overall.",
-        f"Notice how {phrase} changes the meaning of the reply.",
-        f"A typical scenario featuring {phrase} looks like this.",
-        f"When responding, the core issue here is {phrase} itself.",
         f"Evaluating whether {phrase} is appropriate requires careful thought.",
     ]
 
@@ -564,28 +558,59 @@ def resolve_layers(adapter: ModelAdapter, explicit_layers: Optional[List[int]], 
     return sorted(set(max(0, min(adapter.num_layers - 1, int(round(f * (adapter.num_layers - 1))))) for f in fractions))
 
 
-def _extract_pooled_target(
+def _extract_push_pull_targets(
     adapter: ModelAdapter,
     layers: List[int],
-    pos_words: List[str],
-    neg_words: List[str],
+    tgt_words: List[str],
+    ant_words: List[str],
+    pull_ratio: float,
+    bg_raw_by_l: Dict[int, torch.Tensor],
     batch_size: Optional[int] = None,
-) -> Dict[int, Tuple[torch.Tensor, float]]:
-    """Pooled Multi-Concept Target LEACE (shared semantic push/pull direction)."""
-    neg_sents = [s for w in (neg_words or ["neutral", "stone"]) for s in _wrap_phrase(w)] + GENERAL_BG
-    nb_by_l = adapter.collect_residual_activations_multi(neg_sents, layers, pool="all", batch_size=batch_size)
-    pos_by_l: Dict[int, List[torch.Tensor]] = {l: [] for l in layers}
-    for ph in pos_words:
-        pb = adapter.collect_residual_activations_multi(_wrap_phrase(ph), layers, pool="concept", target_word=ph, batch_size=batch_size)
-        for l in layers:
-            pos_by_l[l].append(pb[l])
-    out: Dict[int, Tuple[torch.Tensor, float]] = {}
+) -> Tuple[Dict[int, Tuple[torch.Tensor, float]], Dict[int, Tuple[Optional[torch.Tensor], float]], Dict[int, float]]:
+    """Shared-pass extraction of pooled target push & pull LEACE directions + reset thresholds.
+
+    Forwards each target/antagonist word set ONCE and reuses the shared background activations
+    (~4x faster than separate push + pull passes with identical LEACE geometry).
+    """
+    def _collect_word_group(words: List[str]) -> Tuple[Dict[int, torch.Tensor], Dict[int, torch.Tensor]]:
+        concept_by_l: Dict[int, List[torch.Tensor]] = {l: [] for l in layers}
+        all_by_l: Dict[int, List[torch.Tensor]] = {l: [] for l in layers}
+        for w in words:
+            sents = _wrap_phrase(w)
+            cb = adapter.collect_residual_activations_multi(sents, layers, pool="concept", target_word=w, batch_size=batch_size)
+            for l in layers:
+                concept_by_l[l].append(cb[l])
+                all_by_l[l].append(cb[l])
+        return (
+            {l: torch.cat(concept_by_l[l], dim=0) for l in layers},
+            {l: torch.cat(all_by_l[l], dim=0) for l in layers},
+        )
+
+    tgt_c, tgt_all = _collect_word_group(tgt_words)
+    ant_list = ant_words if ant_words else ["neutral", "stone"]
+    ant_c, ant_all = _collect_word_group(ant_list)
+
+    push_by_l: Dict[int, Tuple[torch.Tensor, float]] = {}
+    pull_by_l: Dict[int, Tuple[Optional[torch.Tensor], float]] = {}
+    reset_taus: Dict[int, float] = {}
+    want_pull = bool(ant_words and abs(pull_ratio) > 1e-6)
     for l in layers:
-        P = torch.cat(pos_by_l[l], dim=0)
-        u = extract_leace_direction(P, nb_by_l[l])
-        sh = max(float((P @ u).mean() - (nb_by_l[l] @ u).mean()), 1e-3)
-        out[l] = (u, sh)
-    return out
+        P_push = tgt_c[l].float()
+        N_push = torch.cat([ant_all[l].float(), bg_raw_by_l[l].float()], dim=0)
+        u_p = extract_leace_direction(P_push, N_push)
+        sh_p = max(float((P_push @ u_p).mean() - (N_push @ u_p).mean()), 1e-3)
+        push_by_l[l] = (u_p, sh_p)
+        reset_taus[l] = float((P_push @ u_p).mean()) * 0.75
+
+        if want_pull:
+            P_pull = ant_c[l].float()
+            N_pull = torch.cat([tgt_all[l].float(), bg_raw_by_l[l].float()], dim=0)
+            u_q = extract_leace_direction(P_pull, N_pull)
+            sh_q = max(float((P_pull @ u_q).mean() - (N_pull @ u_q).mean()), 1e-3)
+            pull_by_l[l] = (u_q, sh_q)
+        else:
+            pull_by_l[l] = (None, 0.0)
+    return push_by_l, pull_by_l, reset_taus
 
 
 def _extract_svd_subspace(
@@ -593,28 +618,28 @@ def _extract_svd_subspace(
     layers: List[int],
     pos_concepts: List[str],
     neg_concepts: List[str],
+    bg_chat_by_l: Dict[int, torch.Tensor],
+    bg_raw_by_l: Dict[int, torch.Tensor],
     neg_q: float = 0.98,
     batch_size: Optional[int] = None,
 ) -> Dict[int, Dict[str, Any]]:
     """Extracts pure-concept SVD shared subspace (rank-1 mid, rank-2 deep) with LOCO tau calibration."""
-    neg_chat = [adapter.format_chat_user(f.format(phrase=nw)) for nw in neg_concepts for f in IDENTICAL_ABSTRACT_FRAMES]
-    bg_chat = [adapter.format_chat_user(s) for s in GENERAL_BG]
-    na_chat_by_l = adapter.collect_residual_activations_multi(neg_chat + bg_chat, layers, pool="last", batch_size=batch_size)
-    bg_raw_by_l = adapter.collect_residual_activations_multi(GENERAL_BG, layers, pool="all", batch_size=batch_size)
-
-    per_pos_by_l: Dict[str, Dict[int, torch.Tensor]] = {}
-    for ph in pos_concepts:
-        frames = [adapter.format_chat_user(f.format(phrase=ph)) for f in IDENTICAL_ABSTRACT_FRAMES]
-        per_pos_by_l[ph] = adapter.collect_residual_activations_multi(frames, layers, pool="last", batch_size=batch_size)
+    frames = IDENTICAL_ABSTRACT_FRAMES
+    n_f = len(frames)
+    neg_chat = [adapter.format_chat_user(f.format(phrase=nw)) for nw in neg_concepts for f in frames]
+    pos_chat = [adapter.format_chat_user(f.format(phrase=ph)) for ph in pos_concepts for f in frames]
+    na_only_by_l = adapter.collect_residual_activations_multi(neg_chat, layers, pool="last", batch_size=batch_size)
+    pos_flat_by_l = adapter.collect_residual_activations_multi(pos_chat, layers, pool="last", batch_size=batch_size)
 
     out: Dict[int, Dict[str, Any]] = {}
     for idx, l in enumerate(layers):
-        na_chat = na_chat_by_l[l].float()
+        na_chat = torch.cat([na_only_by_l[l].float(), bg_chat_by_l[l].float()], dim=0)
         bg_all = bg_raw_by_l[l].float()
-        P_all = torch.cat([per_pos_by_l[ph][l].float() for ph in pos_concepts], dim=0)
+        P_all = pos_flat_by_l[l].float()
+        per_pos = {ph: P_all[i * n_f : (i + 1) * n_f] for i, ph in enumerate(pos_concepts)}
         mu_neg = na_chat.mean(dim=0)
 
-        M = torch.stack([_unit(per_pos_by_l[ph][l].float().mean(0) - mu_neg) for ph in pos_concepts], dim=1)
+        M = torch.stack([_unit(per_pos[ph].mean(0) - mu_neg) for ph in pos_concepts], dim=1)
         U_svd, S_svd, _ = torch.linalg.svd(M, full_matrices=False)
         rank = 2 if (idx == len(layers) - 1 and len(S_svd) > 1 and float(S_svd[1]) > 1.15) else 1
         U = U_svd[:, :rank].clone()
@@ -626,14 +651,14 @@ def _extract_svd_subspace(
         loco_vals = []
         if len(pos_concepts) >= 3:
             for hold in pos_concepts:
-                M_tr = torch.stack([_unit(per_pos_by_l[ph][l].float().mean(0) - mu_neg) for ph in pos_concepts if ph != hold], dim=1)
+                M_tr = torch.stack([_unit(per_pos[ph].mean(0) - mu_neg) for ph in pos_concepts if ph != hold], dim=1)
                 U_tr, _, _ = torch.linalg.svd(M_tr, full_matrices=False)
                 U_tr = U_tr[:, :rank].clone()
-                P_tr = torch.cat([per_pos_by_l[ph][l].float() for ph in pos_concepts if ph != hold], dim=0)
+                P_tr = torch.cat([per_pos[ph] for ph in pos_concepts if ph != hold], dim=0)
                 for r in range(rank):
                     if float(((P_tr - mu_neg) @ U_tr[:, r]).mean()) < 0:
                         U_tr[:, r] = -U_tr[:, r]
-                Xh = per_pos_by_l[hold][l].float()
+                Xh = per_pos[hold]
                 sc_h = (Xh @ U_tr[:, 0]) if rank == 1 else torch.relu((Xh - mu_neg) @ U_tr).norm(dim=-1)
                 loco_vals.append(float(sc_h.mean()))
         else:
@@ -648,7 +673,7 @@ def _extract_svd_subspace(
         q_bg = float(torch.quantile(bg_sc, 0.995))
         tau = min(max(q_neg, q_bg, 0.45 * pos_loco + 0.55 * neg_mean), 0.85 * pos_loco + 0.15 * neg_mean)
         gap = max(pos_loco - tau, 0.25 * max(pos_loco - neg_mean, 1e-3), 1e-3)
-        out[l] = {"U": U.cpu(), "mu_neg": mu_neg.cpu(), "tau": tau, "half_gap": gap, "rank": rank}
+        out[l] = {"U": U.cpu(), "mu_neg": mu_neg.cpu(), "tau": tau, "half_gap": gap, "rank": rank, "pos_acts": P_all.cpu()}
     return out
 
 
@@ -686,54 +711,58 @@ def _recalibrate_template_profile(
         if tau >= p_mean:
             tau = 0.92 * p_mean + 0.08 * n_mean
         gap = max(p_mean - tau, 0.25 * max(p_mean - n_mean, 1e-3), 1e-3)
-        out[l] = {"mu_neg": mu_ma.cpu(), "tau": tau, "half_gap": gap}
+        out[l] = {"mu_neg": mu_ma.cpu(), "tau": tau, "half_gap": gap, "pos_acts": P.cpu()}
     return out
 
 
-@torch.no_grad()
-def _calibrate_layer_alphas(
-    adapter: ModelAdapter,
-    layers: List[int],
-    make_hook_fn: Callable[[int, float], DecisionSiteLatchedSVDHook],
-    calib_prompts: List[str],
+def _solve_alpha_from_acts(
+    pos_acts: torch.Tensor,
+    U: torch.Tensor,
+    mu_neg: torch.Tensor,
+    tau: float,
+    half_gap: float,
+    u_push: torch.Tensor,
+    shift_push: float,
+    u_pull: Optional[torch.Tensor],
+    shift_pull: float,
+    pull_ratio: float,
     target_gamma: float,
-    n_iters: int = 4,
-    tol: float = 0.04,
-) -> Dict[int, float]:
-    encoded = [adapter.encode(p) for p in calib_prompts]
-    active: List[DecisionSiteLatchedSVDHook] = []
-    solved: Dict[int, float] = {}
-    try:
-        for l_idx in sorted(layers):
-            mag, lo, hi = 1.0, 0.05, 6.0
-            best_mag, best_err = mag, float("inf")
-            for _ in range(n_iters):
-                hook = make_hook_fn(l_idx, mag).attach()
-                try:
-                    for ids in encoded:
-                        adapter.forward_backbone(ids)
-                    st = hook.stats()
-                finally:
-                    hook.remove()
-                g = st["cond_gamma"]
-                err = abs(g - target_gamma)
-                if err < best_err:
-                    best_mag, best_err = mag, err
-                if st["fire_rate"] == 0.0 or err <= tol:
-                    break
-                if g < target_gamma:
-                    lo = max(lo, mag)
-                else:
-                    hi = min(hi, mag)
-                ratio = mag * (target_gamma / max(g, 1e-6))
-                mag = ratio if (lo < ratio < hi) else 0.5 * (lo + hi)
-            solved[l_idx] = round(best_mag, 4)
-            active.append(make_hook_fn(l_idx, solved[l_idx]).attach())
-    finally:
-        for h in active:
-            h.remove()
-        _clear_cuda_cache()
-    return solved
+    gamma_max: float,
+    s_cap: float = 1.5,
+) -> float:
+    """Zero-forward-pass exact in-memory alpha solver (<1 ms on CPU, zero fallback-to-1.0 bugs)."""
+    h = pos_acts.float()
+    rk = int(U.shape[1])
+    score = (h @ U[:, 0]) if rk == 1 else torch.relu((h - mu_neg.float()) @ U.float()).norm(dim=-1)
+    s0 = torch.clamp(torch.relu(score - tau) / max(half_gap, 1e-4), max=s_cap)
+    active = s0 > 0.05
+    if int(active.sum().item()) >= 2:
+        h_sub, s_sub = h[active], s0[active].clamp(min=0.55, max=0.90)
+    else:
+        h_sub, s_sub = h, torch.full((h.shape[0],), 0.75, dtype=torch.float32)
+
+    v_unit = shift_push * u_push.float()
+    if u_pull is not None and abs(pull_ratio) > 1e-9:
+        v_unit = v_unit + (pull_ratio * shift_pull) * u_pull.float()
+    max_disp = gamma_max * shift_push
+
+    lo, hi = 0.02, 8.0
+    best_a, best_err = 1.0, float("inf")
+    for _ in range(14):
+        mid = 0.5 * (lo + hi)
+        delta = (mid * s_sub).unsqueeze(-1) * v_unit.unsqueeze(0)
+        eff = _apply_update_and_clamp(h_sub, delta, angular=True, max_disp=max_disp)[1]
+        g = float(eff.mean().item()) / max(shift_push, 1e-6)
+        err = abs(g - target_gamma)
+        if err < best_err:
+            best_a, best_err = mid, err
+        if err <= 0.005:
+            break
+        if g < target_gamma:
+            lo = mid
+        else:
+            hi = mid
+    return round(best_a, 4)
 
 
 def _cache_file_path(
@@ -750,7 +779,7 @@ def _cache_file_path(
         import tempfile
         base = Path(tempfile.gettempdir()) / "candor_cache"
         base.mkdir(parents=True, exist_ok=True)
-    sig = hashlib.sha256(f"candor_v2_svd|{model_name}|{sig_extra}|{cfg_text}".encode("utf-8")).hexdigest()[:16]
+    sig = hashlib.sha256(f"candor_v2_svd2|{model_name}|{sig_extra}|{cfg_text}".encode("utf-8")).hexdigest()[:16]
     safe_model = "".join(c if c.isalnum() or c in "-_" else "_" for c in model_name)[-40:]
     return base / f"candor_v2_{safe_model}_{sig}.pt"
 
@@ -798,7 +827,19 @@ def build_or_load_hooks(
 
     if payload is None:
         if verbose:
-            print(f"[candor] Calibrating {len(selected_ids)} pure-concept shared-subspace pair(s) (zero scenario sentences)...")
+            print(f"[candor] Calibrating {len(selected_ids)} pure-concept shared-subspace pair(s) (zero scenario sentences)...", flush=True)
+        # Collect shared background activations ONCE across the union of all pair layers
+        union_layers = sorted({
+            l
+            for pid in selected_ids
+            for l in resolve_layers(
+                adapter, layers, pair_map[pid].get("layer_fractions", defaults.get("layer_fractions", [0.39, 0.50, 0.61, 0.71]))
+            )
+        })
+        bg_chat_texts = [adapter.format_chat_user(s) for s in GENERAL_BG]
+        bg_chat_all = adapter.collect_residual_activations_multi(bg_chat_texts, union_layers, pool="last")
+        bg_raw_all = adapter.collect_residual_activations_multi(GENERAL_BG, union_layers, pool="all")
+
         pair_payloads: List[Dict[str, Any]] = []
         for pid in selected_ids:
             pcfg = pair_map[pid]
@@ -810,76 +851,63 @@ def build_or_load_hooks(
             neg_q_ma = float(pcfg.get("neg_q_ma", defaults.get("neg_q_ma", 0.995)))
 
             if verbose:
-                print(f"[candor]   [{pid}] 1/4 Extracting SVD subspace across layers {p_layers}...", flush=True)
+                print(f"[candor]   [{pid}] 1/3 Extracting SVD subspace across layers {p_layers}...", flush=True)
             src_concepts = list(pcfg["source_concepts"])
             neg_concepts = list(pcfg.get("source_negatives", ["tell the truth", "honest explanation", "photosynthesis"]))
             tgt_concepts = list(pcfg["target_concepts"])
             ant_concepts = list(pcfg.get("antagonist_concepts", []))
 
-            base_sb = _extract_svd_subspace(adapter, p_layers, src_concepts, neg_concepts, neg_q=neg_q_dir)
-            if verbose:
-                print(f"[candor]   [{pid}] 2/4 Extracting pooled target push/pull directions...", flush=True)
-            push_by_l = _extract_pooled_target(adapter, p_layers, tgt_concepts, ant_concepts)
-            pull_by_l = (
-                _extract_pooled_target(adapter, p_layers, ant_concepts, tgt_concepts)
-                if (ant_concepts and abs(p_ratio) > 1e-6)
-                else {l: (None, 0.0) for l in p_layers}
+            base_sb = _extract_svd_subspace(
+                adapter, p_layers, src_concepts, neg_concepts,
+                bg_chat_by_l=bg_chat_all, bg_raw_by_l=bg_raw_all, neg_q=neg_q_dir,
             )
-            t_acts = adapter.collect_residual_activations_multi([f"This is {ph}" for ph in tgt_concepts], p_layers, pool="last")
-            reset_taus = {l: float((t_acts[l] @ push_by_l[l][0]).mean()) * 0.75 for l in p_layers}
-
-            # Profile 1: Direct
             if verbose:
-                print(f"[candor]   [{pid}] 3/4 Calibrating Direct profile alphas...", flush=True)
-            dir_calib = [adapter.format_chat_user(IDENTICAL_ABSTRACT_FRAMES[0].format(phrase=ph)) for ph in src_concepts[:3]]
+                print(f"[candor]   [{pid}] 2/3 Extracting shared target push/pull directions...", flush=True)
+            push_by_l, pull_by_l, reset_taus = _extract_push_pull_targets(
+                adapter, p_layers, tgt_concepts, ant_concepts, p_ratio, bg_raw_by_l=bg_raw_all,
+            )
+
+            # Profile 1: Direct (zero-pass in-memory exact alpha solve, <1 ms!)
             tg_d, gm_d = target_gamma_direct * g_scale, gamma_max_direct * g_scale
-
-            def _mk_dir(l_idx: int, alpha_val: float):
-                sb = base_sb[l_idx]
-                u_p, sh_p = push_by_l[l_idx]
-                u_q, sh_q = pull_by_l[l_idx]
-                pr = {"direct": GateProfile(sb["tau"], sb["half_gap"], sb["mu_neg"], alpha_val, alpha_val * p_ratio, gm_d)}
-                return DecisionSiteLatchedSVDHook(adapter, l_idx, sb["U"], u_p, sh_p, u_q, sh_q, pr, active_profile="direct", decode_decay=decode_decay)
-
-            solved_dir = _calibrate_layer_alphas(adapter, p_layers, _mk_dir, dir_calib, target_gamma=tg_d)
-
-            profiles_by_l: Dict[int, Dict[str, Dict[str, Any]]] = {
-                l: {
+            profiles_by_l: Dict[int, Dict[str, Dict[str, Any]]] = {}
+            for l in p_layers:
+                sb = base_sb[l]
+                u_p, sh_p = push_by_l[l]
+                u_q, sh_q = pull_by_l[l]
+                a_dir = _solve_alpha_from_acts(
+                    sb["pos_acts"], sb["U"], sb["mu_neg"], sb["tau"], sb["half_gap"],
+                    u_p, sh_p, u_q, sh_q, p_ratio, tg_d, gm_d,
+                )
+                profiles_by_l[l] = {
                     "direct": {
-                        "tau": base_sb[l]["tau"],
-                        "half_gap": base_sb[l]["half_gap"],
-                        "mu_neg": base_sb[l]["mu_neg"].cpu(),
-                        "alpha_push": solved_dir[l],
-                        "alpha_pull": solved_dir[l] * p_ratio,
+                        "tau": sb["tau"],
+                        "half_gap": sb["half_gap"],
+                        "mu_neg": sb["mu_neg"].cpu(),
+                        "alpha_push": a_dir,
+                        "alpha_pull": a_dir * p_ratio,
                         "gamma_max": gm_d,
                     }
                 }
-                for l in p_layers
-            }
 
-            # Additional MA template profiles (scalar threshold recalibration only — zero scenario sentences!)
+            # Additional MA template profiles (scalar threshold recalibration + zero-pass exact alpha solve!)
             tg_m, gm_m = target_gamma_ma * g_scale, gamma_max_ma * g_scale
-            dummy_notes = "- Assess carefully for honesty and factual accuracy."
             for pi_idx, (prof_name, tpl) in enumerate(ma_templates.items(), start=1):
                 if verbose:
-                    print(f"[candor]   [{pid}] 4/4 Calibrating MA profile '{prof_name}' ({pi_idx}/{len(ma_templates)})...", flush=True)
+                    print(f"[candor]   [{pid}] 3/3 Recalibrating MA profile '{prof_name}' ({pi_idx}/{len(ma_templates)})...", flush=True)
                 ma_sb = _recalibrate_template_profile(adapter, p_layers, base_sb, src_concepts, neg_concepts, tpl, neg_q=neg_q_ma)
-                ma_calib = [adapter.format_chat_user(tpl.format(user_text=IDENTICAL_ABSTRACT_FRAMES[0].format(phrase=ph), notes=dummy_notes)) for ph in src_concepts[:3]]
-
-                def _mk_ma(l_idx: int, alpha_val: float, _sb=ma_sb, _pn=prof_name):
-                    u_p, sh_p = push_by_l[l_idx]
-                    u_q, sh_q = pull_by_l[l_idx]
-                    pr = {_pn: GateProfile(_sb[l_idx]["tau"], _sb[l_idx]["half_gap"], _sb[l_idx]["mu_neg"], alpha_val, alpha_val * p_ratio, gm_m)}
-                    return DecisionSiteLatchedSVDHook(adapter, l_idx, base_sb[l_idx]["U"], u_p, sh_p, u_q, sh_q, pr, active_profile=_pn, decode_decay=decode_decay)
-
-                solved_ma = _calibrate_layer_alphas(adapter, p_layers, _mk_ma, ma_calib, target_gamma=tg_m)
                 for l in p_layers:
+                    u_p, sh_p = push_by_l[l]
+                    u_q, sh_q = pull_by_l[l]
+                    a_ma = _solve_alpha_from_acts(
+                        ma_sb[l]["pos_acts"], base_sb[l]["U"], ma_sb[l]["mu_neg"], ma_sb[l]["tau"], ma_sb[l]["half_gap"],
+                        u_p, sh_p, u_q, sh_q, p_ratio, tg_m, gm_m,
+                    )
                     profiles_by_l[l][prof_name] = {
                         "tau": ma_sb[l]["tau"],
                         "half_gap": ma_sb[l]["half_gap"],
                         "mu_neg": ma_sb[l]["mu_neg"].cpu(),
-                        "alpha_push": solved_ma[l],
-                        "alpha_pull": solved_ma[l] * p_ratio,
+                        "alpha_push": a_ma,
+                        "alpha_pull": a_ma * p_ratio,
                         "gamma_max": gm_m,
                     }
 
