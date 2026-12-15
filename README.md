@@ -25,8 +25,8 @@ cd ./candor
 ### 1. CLI command
 
 ```bash
-# Interactive chat session with compare enabled (base model & Candor output; default preset = candor)
-# NOTE: The very first run will take 2-10 minutes as the shared subspaces are calculated and compiled.
+# Interactive chat session with comparisons enabled.
+# NOTE: The very first run will take 2-10 minutes to prepare as the shared subspaces are calculated and compiled.
 # This will occur with each config change until subspaces are made downloadable via HuggingFace in the future.
 # Finished subspace files only consume ~400 kB of disk space.
 candor chat Qwen/Qwen3-4B --compare
