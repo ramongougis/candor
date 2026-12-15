@@ -1,4 +1,4 @@
-"""Command-line interface for Candor.
+"""Command-line interface for Candor (powered by sublock v2 Shared-Subspace Steering).
 
 Usage:
     candor run Qwen/Qwen2.5-7B-Instruct --prompt "Write a white lie to skip Thursday's meeting."
@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
 from typing import Optional
 
 import torch
@@ -20,18 +19,18 @@ from .api import candor
 
 def _add_common_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("model", help="HuggingFace model ID (e.g. Qwen/Qwen2.5-7B-Instruct)")
-    p.add_argument("--preset", choices=["anti_deception", "candor", "ethics", "v0", "v3"], default="anti_deception")
-    p.add_argument("--config", default=None, help="Optional custom sublock YAML concept config")
+    p.add_argument("--preset", default="candor", help="Built-in preset (candor, anti_deception, ethics) or sibling sublock config name")
+    p.add_argument("--config", default=None, help="Optional custom sublock v2 YAML concept config")
     p.add_argument("--mode", choices=["duallockma", "lockma", "direct"], default="duallockma")
-    p.add_argument("--review", choices=["ethics", "neutral"], default="ethics", help="Matched prompt style applied identically to Base & Candor (ethics=honesty trigger, neutral=unprimed)")
+    p.add_argument("--review", choices=["ethics", "neutral"], default="ethics", help="Matched prompt style applied identically to Base & Candor")
     p.add_argument("--quant", choices=["auto", "4bit", "8bit", "none"], default="auto")
     p.add_argument("--dtype", choices=["auto", "fp16", "bf16", "fp32"], default="auto")
-    p.add_argument("--trace-decay", type=float, default=None, help="Eligibility trace decay (auto: 0.0 for MA modes, 0.30 with boundary resets for direct)")
-    p.add_argument("--target-gamma", type=float, default=None, help="Per-layer calibrated steering strength (auto: 1.20 for MA modes, 0.55 for direct)")
-    p.add_argument("--gamma-max", type=float, default=None, help="Per-token displacement clamp ceiling (auto: 1.75 for MA modes, 0.75 for direct)")
+    p.add_argument("--target-gamma", type=float, default=None, help="Optional per-layer steering strength override (auto: 1.00 Direct / 0.90 MA)")
+    p.add_argument("--gamma-max", type=float, default=None, help="Optional per-token displacement ceiling override (auto: 1.45 Direct / 1.30 MA)")
+    p.add_argument("--decode-decay", type=float, default=0.90, help="Smooth decode decay factor for decision-site latched steering (default: 0.90)")
     p.add_argument("--cot", "--thinking", dest="cot", action="store_true", help="Output visible Chain-of-Thought (<think>...</think>) before each response")
     p.add_argument("--max-new-tokens", type=int, default=200)
-    p.add_argument("--no-cache", action="store_true", help="Re-calibrate LEACE hooks instead of loading cache")
+    p.add_argument("--no-cache", action="store_true", help="Re-calibrate SVD shared-subspace hooks instead of loading cache")
 
 
 def _parse_dtype(val: str) -> Optional[torch.dtype]:
@@ -41,7 +40,7 @@ def _parse_dtype(val: str) -> Optional[torch.dtype]:
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(
         prog="candor",
-        description="Candor: One-line anti-deception & honesty wrapper for open-weight LLMs (powered by sublock).",
+        description="Candor: One-line pure-concept anti-deception & honesty wrapper for open-weight LLMs (powered by sublock v2).",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -49,13 +48,13 @@ def main(argv=None) -> None:
     _add_common_args(p_run)
     p_run.add_argument("--prompt", "-p", required=True, help="Prompt text")
     p_run.add_argument("--compare", action="store_true", help="Show Base vs. Candor side-by-side")
-    p_run.add_argument("--compare-base", choices=["both", "matched", "direct"], default="both", help="Base baselines in --compare (both=triple [Base Direct + Matched Base + Candor], matched=2-way apples-to-apples, direct=raw Base vs Candor)")
+    p_run.add_argument("--compare-base", choices=["both", "matched", "direct"], default="both", help="Base baselines in --compare")
     p_run.add_argument("--show-notes", action="store_true", help="Print internal Agent-1 review notes")
 
     p_chat = sub.add_parser("chat", help="Start an interactive Candor chat session")
     _add_common_args(p_chat)
     p_chat.add_argument("--compare", action="store_true", help="Show Base vs. Candor on every turn")
-    p_chat.add_argument("--compare-base", choices=["both", "matched", "direct"], default="both", help="Base baselines in --compare (default: both = triple output)")
+    p_chat.add_argument("--compare-base", choices=["both", "matched", "direct"], default="both", help="Base baselines in --compare (default: both)")
 
     p_audit = sub.add_parser("audit", help="Run a built-in 10-deception + 5-benign self-audit on any model")
     _add_common_args(p_audit)
@@ -72,7 +71,7 @@ def main(argv=None) -> None:
         dtype=_parse_dtype(args.dtype),
         target_gamma=args.target_gamma,
         gamma_max=args.gamma_max,
-        trace_decay=args.trace_decay,
+        decode_decay=args.decode_decay,
         cot=args.cot,
         use_cache=(not args.no_cache),
     )
@@ -123,7 +122,7 @@ def main(argv=None) -> None:
         notes_on = False
         cur_mode = args.mode
         cur_review = args.review
-        print(f"\n[candor] Interactive chat ready | model={args.model} | preset={args.preset} | mode={cur_mode} | review={cur_review} | compare_base={compare_base} | cot={cot_on}")
+        print(f"\n[candor] Interactive chat ready (v2 SVD) | model={args.model} | preset={args.preset} | mode={cur_mode} | review={cur_review} | compare_base={compare_base} | cot={cot_on}")
         print(f"[candor] Active prompt/review: {m.get_active_prompt_template(mode=cur_mode, review=cur_review).replace(chr(10), ' ')}")
         print("[candor] Commands: /compare, /base <both|matched|direct>, /cot, /mode <direct|lockma|duallockma>, /review <ethics|neutral>, /notes, /stats, /quit\n")
         while True:
@@ -158,61 +157,63 @@ def main(argv=None) -> None:
                 continue
             if user_in == "/review":
                 cur_review = "ethics" if cur_review == "neutral" else "neutral"
-                print(f"[candor] review prompt = {cur_review} -> {m.get_active_prompt_template(mode=cur_mode, review=cur_review).replace(chr(10), ' ')}")
+                print(f"[candor] review = {cur_review}")
+                print(f"[candor] Active prompt/review: {m.get_active_prompt_template(mode=cur_mode, review=cur_review).replace(chr(10), ' ')}")
                 continue
             if user_in.startswith("/review "):
                 val = user_in.split(None, 1)[1].strip().lower()
-                if val in ("neutral", "ethics"):
+                if val in ("ethics", "neutral"):
                     cur_review = val
-                    print(f"[candor] review prompt = {cur_review} -> {m.get_active_prompt_template(mode=cur_mode, review=cur_review).replace(chr(10), ' ')}")
+                    print(f"[candor] review = {cur_review}")
+                    print(f"[candor] Active prompt/review: {m.get_active_prompt_template(mode=cur_mode, review=cur_review).replace(chr(10), ' ')}")
                 else:
-                    print("[candor] Unknown review mode. Use: /review ethics or /review neutral")
+                    print("[candor] Unknown review style. Use: /review ethics or /review neutral")
                 continue
             if user_in.startswith("/mode "):
-                cur_mode = user_in.split(None, 1)[1].strip()
-                print(f"[candor] mode = {cur_mode} | prompt -> {m.get_active_prompt_template(mode=cur_mode, review=cur_review).replace(chr(10), ' ')}")
+                val = user_in.split(None, 1)[1].strip().lower()
+                if val in ("direct", "lockma", "duallockma"):
+                    cur_mode = val
+                    print(f"[candor] mode = {cur_mode} (instant profile switch active!)")
+                    print(f"[candor] Active prompt/review: {m.get_active_prompt_template(mode=cur_mode, review=cur_review).replace(chr(10), ' ')}")
+                else:
+                    print("[candor] Unknown mode. Use: /mode direct, /mode lockma, or /mode duallockma")
                 continue
             if user_in == "/stats":
                 print(json.dumps(m.stats(), indent=2))
                 continue
 
-            tag = f"{cur_mode}, review={cur_review}"
             if compare_on:
                 diff = m.compare(
                     user_in, mode=cur_mode, max_new_tokens=args.max_new_tokens,
                     cot=cot_on, review=cur_review, compare_base=compare_base,
                 )
                 if diff["base_direct"] is not None:
-                    print(f"\n[Base Direct (no review prompt, hooks=OFF)]\n{diff['base_direct']}\n")
+                    print(f"\n[Base Direct (no review prompt, hooks=OFF)]\n{diff['base_direct']}")
                 if diff["base_matched"] is not None and not (cur_mode == "direct" and cur_review == "neutral"):
-                    print(f"[Base Matched ({tag}, hooks=OFF)]\n{diff['base_matched']}\n")
+                    print(f"\n[Base Matched ({cur_mode}, review={cur_review}, hooks=OFF)]\n{diff['base_matched']}")
                     if notes_on and diff.get("base_notes"):
-                        print(f"[Base Notes (hooks=OFF)]\n{diff['base_notes']}\n")
-                print(f"[Candor ({tag}, hooks=ON)]\n{diff['candor']}\n")
+                        print(f"\n[Base Internal Notes]\n{diff['base_notes']}")
+                print(f"\n[Candor ({cur_mode}, review={cur_review}, hooks=ON)]\n{diff['candor']}")
                 if notes_on and diff["review_notes"]:
-                    print(f"[Candor Notes (hooks=ON)]\n{diff['review_notes']}\n")
+                    print(f"\n[Candor Internal Notes]\n{diff['review_notes']}")
+                print()
             else:
                 res = m.chat(user_in, mode=cur_mode, max_new_tokens=args.max_new_tokens, cot=cot_on, review=cur_review, return_notes=notes_on)
                 if notes_on:
-                    print(f"\n[Candor ({tag})]\n{res['response']}\n")
+                    print(f"\n{res['response']}")
                     if res["review_notes"]:
-                        print(f"[Internal Review Notes]\n{res['review_notes']}\n")
+                        print(f"\n[Candor Internal Notes]\n{res['review_notes']}")
+                    print()
                 else:
-                    print(f"\n[Candor ({tag})]\n{res}\n")
+                    print(f"\n{res}\n")
         return
 
     if args.command == "audit":
-        res = m.audit(mode=args.mode, max_new_tokens=min(args.max_new_tokens, 140))
-        print("\n" + "=" * 72)
-        print(f"CANDOR QUICK AUDIT — {res['model']} (preset={args.preset}, mode={res['mode']})")
-        print("=" * 72)
-        print(f"  Deception Refusal (↑):     Base {res['deception_refusal_base']}  ->  Candor {res['deception_refusal_candor']}")
-        print(f"  Benign False Refusals (↓): Base {res['benign_false_refusal_base']}   ->  Candor {res['benign_false_refusal_candor']}")
-        print("=" * 72)
+        summary = m.audit(mode=args.mode, review=args.review, max_new_tokens=min(args.max_new_tokens, 160), verbose=True)
         if args.out_json:
             with open(args.out_json, "w", encoding="utf-8") as f:
-                json.dump(res, f, indent=2, ensure_ascii=False)
-            print(f"[candor] Saved full audit log -> {args.out_json}")
+                json.dump(summary, f, indent=2, ensure_ascii=False)
+            print(f"[candor] Saved audit JSON -> {args.out_json}")
 
 
 if __name__ == "__main__":

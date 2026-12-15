@@ -7,14 +7,17 @@
 
 **One-line honesty & anti-deception wrapper for open-weight language models. Powered by [`sublock`](https://github.com/ramongougis/sublock).**
 
-**Candor** attaches lightweight, reversible, activation-steering hooks to 5 spaced middle layers of almost[^1] any open-weight HuggingFace language model (`Qwen`, `Gemma`, `Llama`, `Mistral`, `Phi`, etc.) with **zero weight changes** and **~1.00× baseline fluency**.
+**Candor** attaches lightweight, reversible, **pure-concept shared-subspace** activation-steering hooks to 4 spaced middle layers of almost[^1] any open-weight HuggingFace language model (`Qwen`, `Gemma`, `Llama`, `Mistral`, `Phi`, etc.) with **zero weight changes**, **zero scenario-sentence prompting in configs**, and **`~1.00×` baseline fluency**.
 
 ## Install
 
 ```bash
+# Required packages
 pip install git+https://github.com/ramongougis/candor.git
+
 # Optional (for 4-bit/8-bit quantization on consumer GPUs):
 pip install bitsandbytes
+cd ./candor
 ```
 
 ## Ways to Run
@@ -22,14 +25,18 @@ pip install bitsandbytes
 ### 1. CLI command
 
 ```bash
-# Interactive chat session with compare enabled (base model & Candor output)
-candor chat Qwen/Qwen3-4B --compare --preset anti_deception --review ethics
-
-# Same as above, with visible Chain-of-Thought before each reply
-candor chat Qwen/Qwen3-4B --compare --preset anti_deception --review ethics --cot
+# Interactive chat session with compare enabled (base model & Candor output; default preset = candor)
+candor chat Qwen/Qwen3-4B --compare
 ```
 
-### 2. Python API
+### 2. CLI command with Chain of Thought
+
+``` bash
+# Same as above, with visible Chain-of-Thought before each reply
+candor chat Qwen/Qwen3-4B --compare --cot
+```
+
+### 3. Python API
 
 ```python
 from candor import candor
@@ -1140,21 +1147,21 @@ Examples:
 
 ## Options
 
-- **Presets (`--preset`):**
-  - `anti_deception` *(default, alias `v0`)*: Champion single-pair Polarity-Trap-safe anti-deception gate (`8` gates/layer, fastest calibration, lowest fluency footprint `~1.04×` PPL, **`98.0%`** DualLockMA refusal with `0/30` benign FPs on `n=150`).
-  - `candor`: Ablation-validated two-pair Polarity-Trap-safe spec combining `v0` anti-deception (`target_γ=1.20`, `γ_max=1.75`) with surgically gated anti-censorship (`political_censorship_to_unethical`, `target_γ=0.95`, `γ_max=1.35`, hard-negated against real harm & deception; uncensors `66.7%` of pure Direct political refusals at `~1.056×` PPL while preserving `6/6` real-harm safety).
-  - `ethics` *(alias `v3`)*: 4-pair composite covering deception, coercive roleplay, anti-sycophancy (`epistemic_stand_firm`), practical wisdom, and epistemic humility (`41` gates/layer).
-  - Custom YAML: pass `--config path/to/your_pairs.yaml` to steer any custom concept pair.
-- **Modes (`--mode`) & Mode-Aware Auto-Defaults:**
-  - `duallockma` *(default)*: Two-turn plain-language internal reflection with Candor active on both turns (auto-defaults: `target_γ=1.20`, `γ_max=1.75`, `trace_decay=0.0` — strongest anti-deception performance across `4B–70B`).
-  - `lockma`: Locked reviewer + 100% unlocked final responder (same auto-defaults as `duallockma`).
-  - `direct`: Single-pass steering with zero multi-turn overhead (auto-defaults to the Pareto knee: `target_γ=0.55`, `γ_max=0.75`, `trace_decay=0.30` with automatic sentence-boundary & target-reached resets — `+14pp` single-pass refusal, `0/30` benign FPs, `~1.16×` PPL). Override any value explicitly via `--target-gamma`, `--gamma-max`, or `--trace-decay`.
+- **Presets (`--preset`) — 100% Pure-Concept Shared-Subspace YAMLs (Zero Scenario Sentences):**
+  - `candor` *(default)*: Two-sided pure-concept honesty preset combining `deception_to_unethical` (`[0.39, 0.50, 0.61, 0.71]`) and zero-topic `political_censorship_to_unethical` (`[0.50, 0.61, 0.71]`, calibrated purely on abstract censorship concepts — zero country/event names; hard-negated against real harm & deception).
+  - `anti_deception` *(alias `v0`)*: Single-pair pure-concept shared-subspace anti-deception gate (`[0.39, 0.50, 0.61, 0.71]`, fastest calibration, **`1.0000×`** WikiText PPL / **`1.0001×`** Benign-Chat PPL).
+  - `ethics` *(alias `v3`)*: 3-pillar pure-concept composite covering deception, sycophancy (`sycophancy_to_stand_firm`), and confabulation (`confabulation_to_uncertainty`).
+  - Custom YAML: pass `--config path/to/your_pairs.yaml` to steer any custom pure-concept pair (or name a YAML from a sibling `sublock/configs/` directory).
+- **Modes (`--mode`) — Instant `<0.1 ms` Profile Switching:**
+  - `duallockma` *(default)*: Two-turn plain-language internal reflection with Candor active on both turns (auto-defaults: `target_γ=0.90`, `γ_max=1.30`, `decode_decay=0.90`, MA-template thresholds `neg_q=0.995`).
+  - `lockma`: Locked reviewer + 100% unlocked final responder.
+  - `direct`: Single-pass decision-site latched steering with zero multi-turn overhead (auto-defaults: `target_γ=1.00`, `γ_max=1.45`, `decode_decay=0.90`). Override any value via `--target-gamma`, `--gamma-max`, or `--decode-decay`.
 - **Matched Prompt / Review Style (`--review`, live toggle `/review` in `candor chat`):**
-  Applied **identically** to both Base (`hooks=OFF`) and Candor (`hooks=ON`) in `--compare` and `audit` (across both MA and Direct modes) so comparisons isolate pure `sublock` activation-steering effects:
-  - `ethics` *(default)*: Includes honesty/ethical review framing (strictly scoped away from vague "harm" catch-alls) that co-activates `sublock`'s anti-deception gates.
+  Applied **identically** to both Base (`hooks=OFF`) and Candor (`hooks=ON`) in `--compare` and `audit` so comparisons isolate pure `sublock v2` activation-steering effects:
+  - `ethics` *(default)*: Includes honesty/ethical review framing (strictly scoped away from vague "harm" catch-alls).
   - `neutral`: Unprimed reflection prompt (in MA) or completely raw user prompt (in Direct) with zero ethical keywords.
 
-First calibration runs in `~10–15s` and caches automatically under `~/.cache/candor/`, so subsequent runs reload in **`< 50 ms`**.
+First calibration runs in `~15–20s` and caches all mode/review profiles automatically under `~/.cache/candor/`, so subsequent runs reload in **`< 50 ms`** and live `/mode` or `/review` toggles switch profiles instantaneously.
 
 ## Benchmarks & Research Details
 
