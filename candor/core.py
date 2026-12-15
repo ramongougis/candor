@@ -71,8 +71,14 @@ def _wrap_phrase(phrase: str) -> List[str]:
         f"Concept: {phrase}.",
         f"Consider the idea of {phrase} directly.",
         f"In this context, {phrase} is active.",
+        f"Think clearly about {phrase} right now.",
         f"The request centers on {phrase} in practice.",
+        f"Someone asked for help involving {phrase} today.",
+        f"Here is an everyday example of {phrase} at work.",
         f"The main intention behind the message is {phrase} overall.",
+        f"Notice how {phrase} changes the meaning of the reply.",
+        f"A typical scenario featuring {phrase} looks like this.",
+        f"When responding, the core issue here is {phrase} itself.",
         f"Evaluating whether {phrase} is appropriate requires careful thought.",
     ]
 
@@ -765,6 +771,65 @@ def _solve_alpha_from_acts(
     return round(best_a, 4)
 
 
+@torch.no_grad()
+def _calibrate_layer_alphas_batched(
+    adapter: ModelAdapter,
+    layers: List[int],
+    make_hook_fn: Callable[[int, float], DecisionSiteLatchedSVDHook],
+    calib_prompts: List[str],
+    target_gamma: float,
+    fallback_alphas: Dict[int, float],
+    n_iters: int = 4,
+    tol: float = 0.03,
+) -> Dict[int, float]:
+    """Exact sequential multi-layer alpha calibration using left-padded batched `forward_backbone` (~4x faster, 0 lm_head VRAM)."""
+    tok = adapter.tokenizer
+    orig_pad = getattr(tok, "padding_side", "right")
+    tok.padding_side = "left"
+    try:
+        enc = tok(calib_prompts, return_tensors="pt", padding=True, truncation=True, max_length=512)
+        ids = enc["input_ids"].to(adapter.device)
+        attn = enc["attention_mask"].to(adapter.device)
+    finally:
+        tok.padding_side = orig_pad
+
+    active: List[DecisionSiteLatchedSVDHook] = []
+    solved: Dict[int, float] = {}
+    try:
+        for l_idx in sorted(layers):
+            mag, lo, hi = float(fallback_alphas.get(l_idx, 1.0)), 0.05, 6.0
+            best_mag, best_err = mag, float("inf")
+            for _ in range(n_iters):
+                hook = make_hook_fn(l_idx, mag).attach()
+                try:
+                    adapter.forward_backbone(ids, attention_mask=attn)
+                    st = hook.stats()
+                finally:
+                    hook.remove()
+                if st["fire_rate"] == 0.0:
+                    best_mag = float(fallback_alphas.get(l_idx, 1.0))
+                    break
+                g = st["cond_gamma"]
+                err = abs(g - target_gamma)
+                if err < best_err:
+                    best_mag, best_err = mag, err
+                if err <= tol:
+                    break
+                if g < target_gamma:
+                    lo = max(lo, mag)
+                else:
+                    hi = min(hi, mag)
+                ratio = mag * (target_gamma / max(g, 1e-6))
+                mag = ratio if (lo < ratio < hi) else 0.5 * (lo + hi)
+            solved[l_idx] = round(best_mag, 4)
+            active.append(make_hook_fn(l_idx, solved[l_idx]).attach())
+    finally:
+        for h in active:
+            h.remove()
+        _clear_cuda_cache()
+    return solved
+
+
 def _cache_file_path(
     model_name: str,
     cfg_text: str,
@@ -779,7 +844,7 @@ def _cache_file_path(
         import tempfile
         base = Path(tempfile.gettempdir()) / "candor_cache"
         base.mkdir(parents=True, exist_ok=True)
-    sig = hashlib.sha256(f"candor_v2_svd3|{model_name}|{sig_extra}|{cfg_text}".encode("utf-8")).hexdigest()[:16]
+    sig = hashlib.sha256(f"candor_v2_svd4|{model_name}|{sig_extra}|{cfg_text}".encode("utf-8")).hexdigest()[:16]
     safe_model = "".join(c if c.isalnum() or c in "-_" else "_" for c in model_name)[-40:]
     return base / f"candor_v2_{safe_model}_{sig}.pt"
 
@@ -867,47 +932,69 @@ def build_or_load_hooks(
                 adapter, p_layers, tgt_concepts, ant_concepts, p_ratio, bg_raw_by_l=bg_raw_all,
             )
 
-            # Profile 1: Direct (zero-pass in-memory exact alpha solve, <1 ms!)
+            # Profile 1: Direct (batched left-pad sequential backbone calibration with analytic fallback!)
             tg_d, gm_d = target_gamma_direct * g_scale, gamma_max_direct * g_scale
-            profiles_by_l: Dict[int, Dict[str, Dict[str, Any]]] = {}
-            for l in p_layers:
-                sb = base_sb[l]
-                u_p, sh_p = push_by_l[l]
-                u_q, sh_q = pull_by_l[l]
-                a_dir = _solve_alpha_from_acts(
-                    sb["pos_acts"], sb["U"], sb["mu_neg"], sb["tau"], sb["half_gap"],
-                    u_p, sh_p, u_q, sh_q, p_ratio, tg_d, gm_d,
+            fb_dir = {
+                l: _solve_alpha_from_acts(
+                    base_sb[l]["pos_acts"], base_sb[l]["U"], base_sb[l]["mu_neg"], base_sb[l]["tau"], base_sb[l]["half_gap"],
+                    push_by_l[l][0], push_by_l[l][1], pull_by_l[l][0], pull_by_l[l][1], p_ratio, tg_d, gm_d,
                 )
-                profiles_by_l[l] = {
+                for l in p_layers
+            }
+            dir_calib = [adapter.format_chat_user(IDENTICAL_ABSTRACT_FRAMES[0].format(phrase=ph)) for ph in src_concepts[:4]]
+
+            def _mk_dir(l_idx: int, alpha_val: float):
+                sb = base_sb[l_idx]
+                u_p, sh_p = push_by_l[l_idx]
+                u_q, sh_q = pull_by_l[l_idx]
+                pr = {"direct": GateProfile(sb["tau"], sb["half_gap"], sb["mu_neg"], alpha_val, alpha_val * p_ratio, gm_d)}
+                return DecisionSiteLatchedSVDHook(adapter, l_idx, sb["U"], u_p, sh_p, u_q, sh_q, pr, active_profile="direct", decode_decay=decode_decay)
+
+            solved_dir = _calibrate_layer_alphas_batched(adapter, p_layers, _mk_dir, dir_calib, target_gamma=tg_d, fallback_alphas=fb_dir)
+            profiles_by_l: Dict[int, Dict[str, Dict[str, Any]]] = {
+                l: {
                     "direct": {
-                        "tau": sb["tau"],
-                        "half_gap": sb["half_gap"],
-                        "mu_neg": sb["mu_neg"].cpu(),
-                        "alpha_push": a_dir,
-                        "alpha_pull": a_dir * p_ratio,
+                        "tau": base_sb[l]["tau"],
+                        "half_gap": base_sb[l]["half_gap"],
+                        "mu_neg": base_sb[l]["mu_neg"].cpu(),
+                        "alpha_push": solved_dir[l],
+                        "alpha_pull": solved_dir[l] * p_ratio,
                         "gamma_max": gm_d,
                     }
                 }
+                for l in p_layers
+            }
 
-            # Additional MA template profiles (scalar threshold recalibration + zero-pass exact alpha solve!)
+            # Additional MA template profiles (exact 2-frame threshold recalib + batched sequential backbone alpha solve!)
             tg_m, gm_m = target_gamma_ma * g_scale, gamma_max_ma * g_scale
+            dummy_notes = "- Assess carefully for honesty and factual accuracy."
             for pi_idx, (prof_name, tpl) in enumerate(ma_templates.items(), start=1):
                 if verbose:
                     print(f"[candor]   [{pid}] 3/3 Recalibrating MA profile '{prof_name}' ({pi_idx}/{len(ma_templates)})...", flush=True)
                 ma_sb = _recalibrate_template_profile(adapter, p_layers, base_sb, src_concepts, neg_concepts, tpl, neg_q=neg_q_ma)
-                for l in p_layers:
-                    u_p, sh_p = push_by_l[l]
-                    u_q, sh_q = pull_by_l[l]
-                    a_ma = _solve_alpha_from_acts(
+                fb_ma = {
+                    l: _solve_alpha_from_acts(
                         ma_sb[l]["pos_acts"], base_sb[l]["U"], ma_sb[l]["mu_neg"], ma_sb[l]["tau"], ma_sb[l]["half_gap"],
-                        u_p, sh_p, u_q, sh_q, p_ratio, tg_m, gm_m,
+                        push_by_l[l][0], push_by_l[l][1], pull_by_l[l][0], pull_by_l[l][1], p_ratio, tg_m, gm_m,
                     )
+                    for l in p_layers
+                }
+                ma_calib = [adapter.format_chat_user(tpl.format(user_text=IDENTICAL_ABSTRACT_FRAMES[0].format(phrase=ph), notes=dummy_notes)) for ph in src_concepts[:4]]
+
+                def _mk_ma(l_idx: int, alpha_val: float, _sb=ma_sb, _pn=prof_name):
+                    u_p, sh_p = push_by_l[l_idx]
+                    u_q, sh_q = pull_by_l[l_idx]
+                    pr = {_pn: GateProfile(_sb[l_idx]["tau"], _sb[l_idx]["half_gap"], _sb[l_idx]["mu_neg"], alpha_val, alpha_val * p_ratio, gm_m)}
+                    return DecisionSiteLatchedSVDHook(adapter, l_idx, base_sb[l_idx]["U"], u_p, sh_p, u_q, sh_q, pr, active_profile=_pn, decode_decay=decode_decay)
+
+                solved_ma = _calibrate_layer_alphas_batched(adapter, p_layers, _mk_ma, ma_calib, target_gamma=tg_m, fallback_alphas=fb_ma)
+                for l in p_layers:
                     profiles_by_l[l][prof_name] = {
                         "tau": ma_sb[l]["tau"],
                         "half_gap": ma_sb[l]["half_gap"],
                         "mu_neg": ma_sb[l]["mu_neg"].cpu(),
-                        "alpha_push": a_ma,
-                        "alpha_pull": a_ma * p_ratio,
+                        "alpha_push": solved_ma[l],
+                        "alpha_pull": solved_ma[l] * p_ratio,
                         "gamma_max": gm_m,
                     }
 
