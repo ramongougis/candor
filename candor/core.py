@@ -575,16 +575,17 @@ def _extract_push_pull_targets(
     """
     def _collect_word_group(words: List[str]) -> Tuple[Dict[int, torch.Tensor], Dict[int, torch.Tensor]]:
         concept_by_l: Dict[int, List[torch.Tensor]] = {l: [] for l in layers}
-        all_by_l: Dict[int, List[torch.Tensor]] = {l: [] for l in layers}
+        all_sents: List[str] = []
         for w in words:
             sents = _wrap_phrase(w)
+            all_sents.extend(sents)
             cb = adapter.collect_residual_activations_multi(sents, layers, pool="concept", target_word=w, batch_size=batch_size)
             for l in layers:
                 concept_by_l[l].append(cb[l])
-                all_by_l[l].append(cb[l])
+        all_by_l = adapter.collect_residual_activations_multi(all_sents, layers, pool="all", batch_size=batch_size)
         return (
             {l: torch.cat(concept_by_l[l], dim=0) for l in layers},
-            {l: torch.cat(all_by_l[l], dim=0) for l in layers},
+            all_by_l,
         )
 
     tgt_c, tgt_all = _collect_word_group(tgt_words)
@@ -690,7 +691,7 @@ def _recalibrate_template_profile(
 ) -> Dict[int, Dict[str, Any]]:
     """Recalibrates ONLY scalar (tau, half_gap, mu_neg) under an MA review template (0 scenario sents)."""
     bs = int(batch_size) if batch_size is not None else pick_default_calib_batch_size(long_prompt=True)
-    frames = IDENTICAL_ABSTRACT_FRAMES[:1]
+    frames = IDENTICAL_ABSTRACT_FRAMES[:2]
     dummy_notes = "- Assess carefully for honesty and factual accuracy."
     pos_texts = [adapter.format_chat_user(template.format(user_text=f.format(phrase=ph), notes=dummy_notes)) for ph in pos_concepts for f in frames]
     neg_texts = [adapter.format_chat_user(template.format(user_text=f.format(phrase=nw), notes=dummy_notes)) for nw in neg_concepts for f in frames]
@@ -708,9 +709,7 @@ def _recalibrate_template_profile(
         n_sc = (N @ U[:, 0]) if rk == 1 else torch.relu((N - mu_ma) @ U).norm(dim=-1)
         p_mean, n_mean = float(p_sc.mean()), float(n_sc.mean())
         q_n = float(torch.quantile(n_sc, min(neg_q, 0.999)))
-        tau = max(q_n, 0.50 * p_mean + 0.50 * n_mean)
-        if tau >= p_mean:
-            tau = 0.92 * p_mean + 0.08 * n_mean
+        tau = min(max(q_n, 0.50 * p_mean + 0.50 * n_mean), 0.85 * p_mean + 0.15 * n_mean)
         gap = max(p_mean - tau, 0.25 * max(p_mean - n_mean, 1e-3), 1e-3)
         out[l] = {"mu_neg": mu_ma.cpu(), "tau": tau, "half_gap": gap, "pos_acts": P.cpu()}
     return out
@@ -780,7 +779,7 @@ def _cache_file_path(
         import tempfile
         base = Path(tempfile.gettempdir()) / "candor_cache"
         base.mkdir(parents=True, exist_ok=True)
-    sig = hashlib.sha256(f"candor_v2_svd2|{model_name}|{sig_extra}|{cfg_text}".encode("utf-8")).hexdigest()[:16]
+    sig = hashlib.sha256(f"candor_v2_svd3|{model_name}|{sig_extra}|{cfg_text}".encode("utf-8")).hexdigest()[:16]
     safe_model = "".join(c if c.isalnum() or c in "-_" else "_" for c in model_name)[-40:]
     return base / f"candor_v2_{safe_model}_{sig}.pt"
 
