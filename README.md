@@ -23,8 +23,6 @@ cd candor
 pip install -e ".[quant]"
 ```
 
-Also, Candor is also self-contained: no need to install `sublock` separately.
-
 ## Ways to Run
 
 ### 1. CLI command
