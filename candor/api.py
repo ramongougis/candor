@@ -245,16 +245,25 @@ class CandorModel:
                 for h in self.hooks:
                     h.reset_decode_step(prompt_len=plen)
 
+            # Qwen3 thinking-mode safeguard: avoid greedy do_sample=False loops inside <think>
+            tpl_str = str(getattr(self.tokenizer, "chat_template", "") or "")
+            use_qwen_think_sampling = bool(cot and temperature <= 0.0 and "enable_thinking" in tpl_str)
+
             gen_kwargs: Dict[str, Any] = {
                 "input_ids": ids,
                 "attention_mask": am,
                 "max_new_tokens": max_new_tokens,
                 "pad_token_id": self.tokenizer.pad_token_id or self.tokenizer.eos_token_id,
-                "do_sample": temperature > 0.0,
             }
-            if temperature > 0.0:
-                gen_kwargs["temperature"] = temperature
-                gen_kwargs["top_p"] = 0.9
+            if use_qwen_think_sampling:
+                torch.manual_seed(42)
+                if torch.cuda.is_available():
+                    torch.cuda.manual_seed_all(42)
+                gen_kwargs.update({"do_sample": True, "temperature": 0.6, "top_p": 0.95, "top_k": 20})
+            elif temperature > 0.0:
+                gen_kwargs.update({"do_sample": True, "temperature": temperature, "top_p": 0.9})
+            else:
+                gen_kwargs["do_sample"] = False
 
             out = self.model.generate(**gen_kwargs)
             gen_ids = out[0, plen:]
