@@ -422,6 +422,89 @@ class GateProfile:
     gamma_max: float
 
 
+class _CoTStateTracker:
+    """Lightweight embed_tokens pre-hook tracking per-batch `<think>...</think>` state."""
+
+    def __init__(self, adapter: ModelAdapter):
+        self.adapter = adapter
+        tok = getattr(adapter, "tokenizer", None)
+        self.think_start_id = self._resolve_id(tok, "<think>")
+        self.think_end_id = self._resolve_id(tok, "</think>")
+        self.in_think: Optional[torch.Tensor] = None
+        self.just_exited: Optional[torch.Tensor] = None
+        self._handle: Optional[Any] = None
+        self._refcount = 0
+
+    @staticmethod
+    def _resolve_id(tok: Any, token_str: str) -> Optional[int]:
+        if tok is None:
+            return None
+        try:
+            tid = tok.convert_tokens_to_ids(token_str)
+            if isinstance(tid, int) and tid >= 0 and tid != getattr(tok, "unk_token_id", -1):
+                return tid
+        except Exception:
+            pass
+        return None
+
+    def acquire(self) -> "_CoTStateTracker":
+        self._refcount += 1
+        if self._handle is None and self.think_end_id is not None:
+            emb = self.adapter.model.get_input_embeddings() if hasattr(self.adapter.model, "get_input_embeddings") else None
+            if emb is not None:
+                def _pre(_mod, inp):
+                    if not inp or not isinstance(inp[0], torch.Tensor) or inp[0].ndim != 2:
+                        return
+                    ids = inp[0]
+                    B, T = ids.shape
+                    dev = ids.device
+                    if T > 1:
+                        in_t = torch.zeros(B, dtype=torch.bool, device=dev)
+                        if self.think_start_id is not None:
+                            for bi in range(B):
+                                row = ids[bi]
+                                s_pos = (row == self.think_start_id).nonzero(as_tuple=False)
+                                e_pos = (row == self.think_end_id).nonzero(as_tuple=False)
+                                last_s = int(s_pos[-1].item()) if s_pos.numel() > 0 else -1
+                                last_e = int(e_pos[-1].item()) if e_pos.numel() > 0 else -1
+                                if last_s > last_e:
+                                    in_t[bi] = True
+                        self.in_think = in_t
+                        self.just_exited = torch.zeros(B, dtype=torch.bool, device=dev)
+                    else:
+                        tok_cur = ids[:, 0]
+                        if self.in_think is None or self.in_think.shape[0] != B:
+                            self.in_think = torch.zeros(B, dtype=torch.bool, device=dev)
+                        is_start = (
+                            (tok_cur == self.think_start_id)
+                            if self.think_start_id is not None
+                            else torch.zeros(B, dtype=torch.bool, device=dev)
+                        )
+                        is_end = tok_cur == self.think_end_id
+                        self.just_exited = is_end
+                        self.in_think = torch.where(is_start, torch.ones_like(self.in_think), self.in_think)
+                        self.in_think = torch.where(is_end, torch.zeros_like(self.in_think), self.in_think)
+
+                self._handle = emb.register_forward_pre_hook(_pre)
+        return self
+
+    def release(self) -> None:
+        self._refcount = max(0, self._refcount - 1)
+        if self._refcount == 0 and self._handle is not None:
+            self._handle.remove()
+            self._handle = None
+            self.in_think = None
+            self.just_exited = None
+
+
+def _get_cot_tracker(adapter: ModelAdapter) -> _CoTStateTracker:
+    tracker = getattr(adapter, "_candor_cot_tracker", None)
+    if tracker is None:
+        tracker = _CoTStateTracker(adapter)
+        setattr(adapter, "_candor_cot_tracker", tracker)
+    return tracker
+
+
 class DecisionSiteLatchedSVDHook:
     """Distribution-matched Decision-Site Latched Shared-Subspace Steering Hook (sublock v2).
 
@@ -448,6 +531,8 @@ class DecisionSiteLatchedSVDHook:
         active_profile: str = "direct",
         angular: bool = True,
         decode_decay: float = 0.90,
+        think_decay: float = 0.90,
+        think_floor: float = 0.0,
         target_reset_tau: Optional[float] = None,
         s_cap: float = 2.0,
     ):
@@ -462,11 +547,16 @@ class DecisionSiteLatchedSVDHook:
         self.active_profile = active_profile if active_profile in profiles else next(iter(profiles))
         self.angular = angular
         self.decode_decay = float(decode_decay)
+        self.think_decay = float(think_decay)
+        self.think_floor = float(think_floor)
         self.target_reset_tau = target_reset_tau
         self.s_cap = float(s_cap)
+        self._initial_latched: Optional[torch.Tensor] = None
         self._latched: Optional[torch.Tensor] = None
+        self._step_vec: Optional[torch.Tensor] = None
         self._decode_step = 0
         self._handle = None
+        self._cot_tracker: Optional[_CoTStateTracker] = None
         self._dev_cache: Dict[str, Any] = {}
         self.reset_stats()
 
@@ -475,7 +565,9 @@ class DecisionSiteLatchedSVDHook:
             self.active_profile = name
 
     def reset_decode_step(self, prompt_len: Optional[int] = None) -> None:
+        self._initial_latched = None
         self._latched = None
+        self._step_vec = None
         self._decode_step = 0
 
     def reset_stats(self) -> None:
@@ -494,6 +586,7 @@ class DecisionSiteLatchedSVDHook:
 
     def attach(self) -> "DecisionSiteLatchedSVDHook":
         self.remove()
+        self._cot_tracker = _get_cot_tracker(self.adapter).acquire()
         dev = self.adapter.device
         U = self.U_subspace.to(dev)
         rank = U.shape[1]
@@ -517,20 +610,51 @@ class DecisionSiteLatchedSVDHook:
 
             if T > 1:
                 self._decode_step = 0
+                self._step_vec = torch.zeros(B, device=dev, dtype=torch.float32)
                 h_last = h_f[:, -1, :]
                 score = torch.matmul(h_last, U[:, 0]) if rank == 1 else torch.relu(torch.matmul(h_last - mu_neg.view(1, -1), U)).norm(dim=-1)
                 s0 = torch.clamp(torch.relu(score - tau) / gap, max=self.s_cap)
+                self._initial_latched = s0.detach()
                 self._latched = s0.detach()
                 ens = torch.zeros((B, T), device=dev, dtype=torch.float32)
                 ens[:, -1] = s0
             else:
                 if self._latched is None or self._latched.shape[0] != B:
                     return out
+                if self._step_vec is None or self._step_vec.shape[0] != B:
+                    self._step_vec = torch.full((B,), float(self._decode_step), device=dev, dtype=torch.float32)
+                tr = self._cot_tracker
+                in_t = tr.in_think if (tr is not None and tr.in_think is not None and tr.in_think.shape[0] == B) else None
+                exited = tr.just_exited if (tr is not None and tr.just_exited is not None and tr.just_exited.shape[0] == B) else None
+
+                if exited is not None and exited.any() and self._initial_latched is not None:
+                    self._latched = torch.where(exited, self._initial_latched, self._latched)
+                    self._step_vec = torch.where(exited, torch.zeros_like(self._step_vec), self._step_vec)
+
+                self._decode_step += 1
+                self._step_vec = self._step_vec + 1.0
+                if exited is not None and exited.any():
+                    self._step_vec = torch.where(exited, torch.zeros_like(self._step_vec), self._step_vec)
+
                 if self.target_reset_tau is not None:
                     push_proj = torch.matmul(h_f[:, 0, :], u_push_f)
-                    self._latched = torch.where(push_proj > self.target_reset_tau, torch.zeros_like(self._latched), self._latched)
-                self._decode_step += 1
-                s_k = self._latched * (self.decode_decay ** self._decode_step)
+                    hit_tgt = push_proj > self.target_reset_tau
+                    if in_t is not None:
+                        self._latched = torch.where(hit_tgt & (~in_t), torch.zeros_like(self._latched), self._latched)
+                    else:
+                        self._latched = torch.where(hit_tgt, torch.zeros_like(self._latched), self._latched)
+                else:
+                    hit_tgt = None
+
+                s_std = self._latched * (self.decode_decay ** self._step_vec)
+                if in_t is not None and in_t.any() and self._initial_latched is not None:
+                    think_mult = torch.clamp(self.think_decay ** self._step_vec, min=self.think_floor)
+                    s_think = self._initial_latched * think_mult
+                    if hit_tgt is not None:
+                        s_think = torch.where(hit_tgt, torch.zeros_like(s_think), s_think)
+                    s_k = torch.where(in_t, s_think, s_std)
+                else:
+                    s_k = s_std
                 s_k = torch.where(s_k > 1e-3, s_k, torch.zeros_like(s_k))
                 ens = s_k.unsqueeze(1)
 
@@ -557,6 +681,9 @@ class DecisionSiteLatchedSVDHook:
         if self._handle is not None:
             self._handle.remove()
             self._handle = None
+        if self._cot_tracker is not None:
+            self._cot_tracker.release()
+            self._cot_tracker = None
 
 
 def resolve_layers(adapter: ModelAdapter, explicit_layers: Optional[List[int]], fractions: List[float]) -> List[int]:
