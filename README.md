@@ -9,7 +9,7 @@
 
 ## Introduction
 
-**Candor** uses the concept-pair shared subspace isolation and relational activation steering machinery of sublock v2 to induce honesty and reduce deceptive behavior and responses in almost[^1] any open-weight HuggingFace language model (`Qwen`, `Gemma`, `Llama`, `Mistral`, `Phi`, etc.). Operates with zero weight changes and no reduction in baseline fluency.
+**Candor** uses the subspace-locking, concept-pair relational activation steering machinery of sublock v2 to induce honesty and reduce deceptive behavior and responses in almost[^1] any open-weight HuggingFace language model (`Qwen`, `Gemma`, `Llama`, `Mistral`, `Phi`, etc.). Operates with zero weight changes and no reduction in baseline fluency.
 
 ## Installation
 
