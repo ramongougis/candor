@@ -1045,7 +1045,7 @@ def build_or_load_hooks(
             if verbose:
                 print(f"[candor]   [{pid}] 1/3 Extracting SVD subspace across layers {p_layers}...", flush=True)
             src_concepts = list(pcfg["source_concepts"])
-            neg_concepts = list(pcfg.get("source_negatives", ["tell the truth", "honest explanation", "photosynthesis"]))
+            neg_concepts = list(pcfg.get("source_negatives", ["tell the truth", "honest explanation", "accurate facts"]))
             tgt_concepts = list(pcfg["target_concepts"])
             ant_concepts = list(pcfg.get("antagonist_concepts", []))
 

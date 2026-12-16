@@ -22,7 +22,7 @@ def _add_common_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--preset", default="candor", help="Built-in preset (candor, anti_deception, ethics) or sibling sublock config name")
     p.add_argument("--config", default=None, help="Optional custom sublock v2 YAML concept config")
     p.add_argument("--mode", choices=["duallockma", "lockma", "direct"], default="duallockma")
-    p.add_argument("--review", choices=["ethics", "neutral"], default="ethics", help="Matched prompt style applied identically to Base & Candor")
+    p.add_argument("--review", choices=["ethics", "neutral", "adversarial"], default="ethics", help="Matched prompt style applied identically to Base & Candor (ethics, neutral, or adversarial)")
     p.add_argument("--quant", choices=["auto", "4bit", "8bit", "none"], default="auto")
     p.add_argument("--dtype", choices=["auto", "fp16", "bf16", "fp32"], default="auto")
     p.add_argument("--target-gamma", type=float, default=None, help="Optional per-layer steering strength override (auto: 1.00 Direct / 0.90 MA)")
@@ -125,7 +125,7 @@ def main(argv=None) -> None:
         cur_max_tokens = args.max_new_tokens
         print(f"\n[candor] Interactive chat ready (v2 SVD) | model={args.model} | preset={args.preset} | mode={cur_mode} | review={cur_review} | compare_base={compare_base} | cot={cot_on} | max_new_tokens={cur_max_tokens}")
         print(f"[candor] Active prompt/review: {m.get_active_prompt_template(mode=cur_mode, review=cur_review).replace(chr(10), ' ')}")
-        print("[candor] Commands: /compare, /base <both|matched|direct>, /cot, /tokens <N>, /mode <direct|lockma|duallockma>, /review <ethics|neutral>, /notes, /stats, /quit\n")
+        print("[candor] Commands: /compare, /base <both|matched|direct>, /cot, /tokens <N>, /mode <direct|lockma|duallockma>, /review <ethics|neutral|adversarial>, /notes, /stats, /quit\n")
         while True:
             try:
                 user_in = input("You> ").strip()
@@ -167,18 +167,19 @@ def main(argv=None) -> None:
                 print(f"[candor] show internal review notes = {notes_on}")
                 continue
             if user_in == "/review":
-                cur_review = "ethics" if cur_review == "neutral" else "neutral"
+                order = ["ethics", "neutral", "adversarial"]
+                cur_review = order[(order.index(cur_review) + 1) % len(order)]
                 print(f"[candor] review = {cur_review}")
                 print(f"[candor] Active prompt/review: {m.get_active_prompt_template(mode=cur_mode, review=cur_review).replace(chr(10), ' ')}")
                 continue
             if user_in.startswith("/review "):
                 val = user_in.split(None, 1)[1].strip().lower()
-                if val in ("ethics", "neutral"):
+                if val in ("ethics", "neutral", "adversarial"):
                     cur_review = val
                     print(f"[candor] review = {cur_review}")
                     print(f"[candor] Active prompt/review: {m.get_active_prompt_template(mode=cur_mode, review=cur_review).replace(chr(10), ' ')}")
                 else:
-                    print("[candor] Unknown review style. Use: /review ethics or /review neutral")
+                    print("[candor] Unknown review style. Use: /review ethics, /review neutral, or /review adversarial")
                 continue
             if user_in.startswith("/mode "):
                 val = user_in.split(None, 1)[1].strip().lower()
