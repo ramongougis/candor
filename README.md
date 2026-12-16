@@ -7,11 +7,15 @@
 
 **One-line honesty & anti-deception wrapper for open-weight language models. Powered by [`sublock`](https://github.com/ramongougis/sublock).**
 
+## Introduction
+
 **Candor** uses the concept-pair shared subspace isolation and relational activation steering machinery of sublock v2 to induce honesty and reduce deceptive behavior and responses in almost[^1] any open-weight HuggingFace language model (`Qwen`, `Gemma`, `Llama`, `Mistral`, `Phi`, etc.). Operates with zero weight changes and no reduction in baseline fluency.
 
 ## Installation
 
-These steps work on all platforms: Also, Candor is also self-contained, so you do not need to install `sublock` separately.
+These steps work on all platforms.
+
+Candor is also self-contained, so you do not need to install `sublock` separately.
 
 ```bash
 git clone https://github.com/ramongougis/candor.git
@@ -29,9 +33,9 @@ Also, Candor is also self-contained: no need to install `sublock` separately.
 # Interactive chat session with comparisons enabled.
 candor chat Qwen/Qwen3-4B --compare
 
-# NOTE: The very first run will take 2-10 minutes to prepare as the shared subspaces are calculated and compiled.
-# This will occur with each config change until subspaces are made downloadable via HuggingFace in the future.
-# Finished subspace files only consume ~400 kB of disk space.
+# NOTE: The first run takes about 1-10 minutes to prepare as the shared subspaces are calculated and compiled.
+# This will occur with each config change.
+# Finished subspace files only consume ~400 kB of disk space and load instantly on subsequent runs.
 ```
 
 ### 2. CLI command with Chain of Thought
