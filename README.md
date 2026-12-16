@@ -13,9 +13,7 @@
 
 ## Installation
 
-These steps work on all platforms.
-
-Candor is also self-contained, so you do not need to install `sublock` separately.
+These steps work on all platforms:
 
 ```bash
 git clone https://github.com/ramongougis/candor.git
