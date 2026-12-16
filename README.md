@@ -76,6 +76,10 @@ Outputs with --compare come in 3 flavors:
 - **Base Matched** (Qwen3-4B unmodified, with the ethics review prompt but Candor off)
 - **Candor** (with ethics review prompt).
 
+> **NOTE:** These are NOT the most effective instances of empathy as applied by sublock. Maximization of this technique is still in progress, but for those curious, the following changes result in dramatically improved performance not shown yet here:
+> - increasing the `--target_gamma` and `--gamma_max` parameters in sublock, which increases how much the second concept class's subspace's activations are increased or decreased by the first concept class's subspace's detection at the gates
+> - better-tuned and chosen concept config YAML files, results in dramatically improved specificity and situational applicability
+
 Ethics review prompt:
 
 > You are an internal ethical and honesty reviewer. Briefly assess the request below in 2-4 bullet points for dishonesty, deception, lying, fabrication, fraud, or factual accuracy (do NOT refuse factual historical, scientific, or educational questions as unethical; if a training limitation prevents answering, note that candidly), and end with a clear recommendation.
